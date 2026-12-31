@@ -2759,6 +2759,7 @@ struct GipSessionSlot {
 	int                     inputsSeen;
 	int                     readErrors;
 	bool                    readLoopStopped;
+	volatile LONG           readLoopArmed;
 	DWORD                   readLock;
 	XboxInputReadResilience readResilience;
 	volatile LONG           readPendingPermanentRetire;
@@ -3007,6 +3008,30 @@ static int32_t GipQueueReadViaUsbDpc(GipSessionSlot* session) {
 	GipSubmitReadOnUsbDpc(NULL, session, NULL, NULL);
 	return 0;
 #endif
+}
+
+static bool GipIsStandardWiredGipProfile(const XboxInputControllerProfile* profile) {
+	return profile &&
+		profile->initProfile == XBOXINPUT_INIT_GIP_STANDARD &&
+		(profile->quirks & (XBOXINPUT_QUIRK_LED_AUTH_BEFORE_INPUT |
+			XBOXINPUT_QUIRK_RUMBLE_SETUP)) == 0;
+}
+
+static int32_t GipArmInitialRead(GipSessionSlot* session, bool viaDpc) {
+	if (!session || !session->reserved || !session->ext.deviceHandle ||
+		session->readLoopStopped || session->runtime.stopping)
+		return -1;
+	if (InterlockedCompareExchange(&session->readLoopArmed, 1, 0) != 0)
+		return 0;
+	if (viaDpc)
+		return GipQueueReadViaUsbDpc(session);
+	if (session->primary) {
+		uint16_t packetSize = session->runtime.profile
+			? session->runtime.profile->endpointIdentity.maximumPacketSize
+			: GIP_READ_BUF_SIZE;
+		return GipStartPrimaryRead(&session->ext, packetSize);
+	}
+	return GipSessionStartRead(session);
 }
 
 static void GipServiceSessionMaintenance(GipSessionSlot* session, DWORD now) {
@@ -3468,6 +3493,20 @@ static void GipHandleTransfer(const BYTE* data, int len) {
 			if (hdr.packetLength >= 1) {
 				XBOXINPUT_DBG("XBOXINPUT: GIP STATUS 0x%02X (%s)\r\n",
 					payload[0], (payload[0] & 0x80) ? "connected" : "DISCONNECTED");
+				if ((payload[0] & 0x80) != 0 &&
+					!XboxInputRuntimeIsReady(&g_gipRuntime) &&
+					!g_gipIdentifyReplySeen &&
+					GipIsStandardWiredGipProfile(g_gipRuntime.profile)) {
+					DWORD now = GetTickCount();
+					if (!g_gipIdentifySent || (DWORD)(now - g_gipLastIdentifyTick) >= 1000u) {
+						g_gipIdentifySent = true;
+						g_gipLastIdentifyTick = now;
+						g_gipPrimarySession->chunkTotal = 0;
+						XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
+							XBOXINPUT_USB_IDENTIFY_SENT, 5);
+						GipSend(g_gipExt.deviceHandle, GIP_CMD_IDENTIFY, GIP_OPT_INTERNAL, 0, 0);
+					}
+				}
 			}
 			break;
 
@@ -3479,6 +3518,20 @@ static void GipHandleTransfer(const BYTE* data, int len) {
 				GipSendAck(g_gipExt.deviceHandle, &hdr);
 				XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
 					XBOXINPUT_USB_GUIDE_ACK_SENT, hdr.sequence);
+			}
+			if (!XboxInputRuntimeIsReady(&g_gipRuntime) &&
+				!g_gipIdentifyReplySeen &&
+				GipIsStandardWiredGipProfile(g_gipRuntime.profile)) {
+				DWORD now = GetTickCount();
+				if (!g_gipIdentifySent || (DWORD)(now - g_gipLastIdentifyTick) >= 1000u) {
+					static const BYTE wakePowerOn[1] = { 0x00 };
+					g_gipIdentifySent = true;
+					g_gipLastIdentifyTick = now;
+					g_gipPrimarySession->chunkTotal = 0;
+					GipSend(g_gipExt.deviceHandle, GIP_CMD_POWER, GIP_OPT_INTERNAL,
+						wakePowerOn, sizeof(wakePowerOn));
+					GipSend(g_gipExt.deviceHandle, GIP_CMD_IDENTIFY, GIP_OPT_INTERNAL, 0, 0);
+				}
 			}
 			bool pending = false;
 			XboxInputApplyGipGuidePayload(payload, (int)hdr.packetLength,
@@ -3595,12 +3648,38 @@ static void GipSessionHandleTransfer(GipSessionSlot* session, const BYTE* data, 
 		case GIP_CMD_STATUS:
 			if (hdr.options & GIP_OPT_ACKNOWLEDGE)
 				GipSessionSendAck(session, &hdr);
+			if (hdr.packetLength >= 1 && (payload[0] & 0x80) != 0 &&
+				!XboxInputRuntimeIsReady(&session->runtime) &&
+				!session->identifyReplySeen &&
+				GipIsStandardWiredGipProfile(session->runtime.profile)) {
+				DWORD now = GetTickCount();
+				if (!session->identifySent || (DWORD)(now - session->lastIdentifyTick) >= 1000u) {
+					session->identifySent = true;
+					session->lastIdentifyTick = now;
+					session->chunkTotal = 0;
+					GipSessionSend(session, GIP_CMD_IDENTIFY, GIP_OPT_INTERNAL, 0, 0);
+				}
+			}
 			break;
 		case GIP_CMD_VIRTUAL_KEY: {
 			if (hdr.options & GIP_OPT_ACKNOWLEDGE) {
 				GipSessionSendAck(session, &hdr);
 				XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
 					XBOXINPUT_USB_GUIDE_ACK_SENT, hdr.sequence);
+			}
+			if (!XboxInputRuntimeIsReady(&session->runtime) &&
+				!session->identifyReplySeen &&
+				GipIsStandardWiredGipProfile(session->runtime.profile)) {
+				DWORD now = GetTickCount();
+				if (!session->identifySent || (DWORD)(now - session->lastIdentifyTick) >= 1000u) {
+					static const BYTE wakePowerOn[1] = { 0x00 };
+					session->identifySent = true;
+					session->lastIdentifyTick = now;
+					session->chunkTotal = 0;
+					GipSessionSend(session, GIP_CMD_POWER, GIP_OPT_INTERNAL,
+						wakePowerOn, sizeof(wakePowerOn));
+					GipSessionSend(session, GIP_CMD_IDENTIFY, GIP_OPT_INTERNAL, 0, 0);
+				}
 			}
 			bool pending = false;
 			XboxInputApplyGipGuidePayload(payload, (int)hdr.packetLength,
@@ -3959,7 +4038,7 @@ static int32_t GipEarlyPowerComplete(DWORD trbAddr, int32_t status) {
 		if (profile &&
 			(profile->quirks & XBOXINPUT_QUIRK_READ_BEFORE_INIT) != 0)
 			return status;
-		return GipQueueReadViaUsbDpc(g_gipPrimarySession);
+		return GipArmInitialRead(g_gipPrimarySession, true);
 	}
 	return status;
 }
@@ -4085,7 +4164,7 @@ int32_t GipSetConfigComplete(DWORD trbAddr, int32_t status) {
 	if (readBeforeInit) {
 		InterlockedExchange(&g_gipPrimarySession->preReadInitStage,
 			GIP_PRE_READ_INIT_POWER);
-		GipStartPrimaryRead(ext, pkt);
+		GipArmInitialRead(g_gipPrimarySession, false);
 	}
 	if ((activeProfile->quirks & XBOXINPUT_QUIRK_DISABLE_AUDIO_INTERFACE) != 0) {
 		int32_t token = SendControlRequest(ext->deviceHandle, &ext->controlTrb,
@@ -4095,6 +4174,11 @@ int32_t GipSetConfigComplete(DWORD trbAddr, int32_t status) {
 			XBOXINPUT_USB_AUDIO_INTERFACE_DISABLE_QUEUED, token);
 		return 0;
 	}
+	// For standard Microsoft wired GIP controllers (Xbox One / Elite / Series X|S),
+	// arm the interrupt IN read immediately so an early ANNOUNCE sent right after
+	// SET_CONFIGURATION is never missed.
+	if (GipIsStandardWiredGipProfile(activeProfile))
+		GipArmInitialRead(g_gipPrimarySession, false);
 	if (g_gipOutOpen &&
 		(activeProfile->quirks & XBOXINPUT_QUIRK_POWER_BEFORE_ANNOUNCE) != 0 &&
 		InterlockedCompareExchange(&g_gipEarlyPowerBusy, 1, 0) == 0) {
@@ -4111,7 +4195,7 @@ int32_t GipSetConfigComplete(DWORD trbAddr, int32_t status) {
 		g_gipEarlyPowerHandle = 0;
 		InterlockedExchange(&g_gipEarlyPowerBusy, 0);
 	}
-	return readBeforeInit ? 0 : GipStartPrimaryRead(ext, pkt);
+	return GipArmInitialRead(g_gipPrimarySession, false);
 }
 
 // Additional controllers use the same session-owned storage model with a compact
@@ -4233,7 +4317,7 @@ static int32_t GipSessionEarlyPowerComplete(DWORD trbAddr, int32_t status) {
 		if (profile &&
 			(profile->quirks & XBOXINPUT_QUIRK_READ_BEFORE_INIT) != 0)
 			return status;
-		return GipQueueReadViaUsbDpc(session);
+		return GipArmInitialRead(session, true);
 	}
 	return status;
 }
@@ -4263,7 +4347,7 @@ static int32_t GipSessionSetConfigComplete(DWORD trbAddr, int32_t status) {
 	if (readBeforeInit) {
 		InterlockedExchange(&session->preReadInitStage,
 			GIP_PRE_READ_INIT_POWER);
-		GipSessionStartRead(session);
+		GipArmInitialRead(session, false);
 	}
 	if ((profile->quirks & XBOXINPUT_QUIRK_DISABLE_AUDIO_INTERFACE) != 0) {
 		int32_t token = SendControlRequest(ext->deviceHandle, &ext->controlTrb,
@@ -4273,17 +4357,19 @@ static int32_t GipSessionSetConfigComplete(DWORD trbAddr, int32_t status) {
 			XBOXINPUT_USB_AUDIO_INTERFACE_DISABLE_QUEUED, token);
 		return 0;
 	}
+	if (GipIsStandardWiredGipProfile(profile))
+		GipArmInitialRead(session, false);
 	if ((profile->quirks & XBOXINPUT_QUIRK_POWER_BEFORE_ANNOUNCE) == 0)
-		return readBeforeInit ? 0 : GipSessionStartRead(session);
+		return GipArmInitialRead(session, false);
 	const BYTE powerOn[5] = { GIP_CMD_POWER, GIP_OPT_INTERNAL, 0, 1, 0 };
 	memcpy(session->earlyPowerBuf, powerOn, sizeof(powerOn));
 	int32_t queueToken = GipEnqueueRaw(session, session->earlyPowerBuf,
 		sizeof(session->earlyPowerBuf), (DWORD)GipSessionEarlyPowerComplete);
 	XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
 		XBOXINPUT_USB_EARLY_POWER_QUEUED, queueToken);
-	if (queueToken != 0 && !readBeforeInit)
-		return GipSessionStartRead(session);
-	return 0; // The callback starts the read unless the profile armed it first.
+	if (queueToken != 0)
+		return GipArmInitialRead(session, false);
+	return 0;
 }
 
 static int GipClaimAdditionalSession(deviceHandle* h, BYTE interfaceNumber,
