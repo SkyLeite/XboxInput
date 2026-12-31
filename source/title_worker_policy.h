@@ -61,4 +61,39 @@ static bool XboxInputTitleUiWorkerAllowed(unsigned int title,
         !xbox1Title;
 }
 
+// Track active worker ownership by both loaded module handle and title ID.
+// Prevents duplicate worker threads when multiple title threads (such as in
+// Aurora) call XamInputGetState concurrently, and enables a lock-free fast path
+// once the worker for the current loaded executable module is already running.
+struct XboxInputTitleUiWorkerState {
+    unsigned int activeModule;
+    unsigned int activeTitle;
+    bool running;
+
+    bool IsAlreadyRunningForModule(unsigned int moduleAddress) const {
+        return running && moduleAddress != 0 && activeModule == moduleAddress;
+    }
+
+    bool TryBeginLaunch(unsigned int moduleAddress, unsigned int title) {
+        if (moduleAddress == 0 || title == 0)
+            return false;
+        if (running && activeModule == moduleAddress && activeTitle == title)
+            return false;
+        activeModule = moduleAddress;
+        activeTitle = title;
+        running = true;
+        return true;
+    }
+
+    void EndLaunchFailure(unsigned int moduleAddress, unsigned int title) {
+        if (activeModule == moduleAddress && activeTitle == title)
+            running = false;
+    }
+
+    void OnWorkerExit(unsigned int moduleAddress, unsigned int title) {
+        if (activeModule == moduleAddress && activeTitle == title)
+            running = false;
+    }
+};
+
 #endif

@@ -51,5 +51,22 @@ int main() {
     assert(XboxInputTitleUiWorkerAllowed(0xFFFE07D1u, true, false)); // Dashboard
     assert(XboxInputTitleUiWorkerAllowed(0xF0000001u, true, false)); // Homebrew
     puts("PASS: OG/launcher/transition excluded; native/dashboard allowed; missing classifier fails closed for UI only");
+
+    // Verify race-free worker ownership and fast-path deduplication across threads/titles.
+    XboxInputTitleUiWorkerState state = { 0, 0, false };
+    assert(!state.IsAlreadyRunningForModule(0x82000000u));
+    assert(state.TryBeginLaunch(0x82000000u, 0x00000166u)); // Aurora launch
+    assert(state.IsAlreadyRunningForModule(0x82000000u));
+    assert(!state.TryBeginLaunch(0x82000000u, 0x00000166u)); // Concurrent thread must not spawn duplicate
+    assert(!state.IsAlreadyRunningForModule(0x83000000u));   // New loaded title module misses fast path
+    assert(state.TryBeginLaunch(0x83000000u, 0x4D530910u));  // Game launch replaces Aurora ownership
+    state.OnWorkerExit(0x82000000u, 0x00000166u);            // Stale Aurora worker exit cannot clear game state
+    assert(state.IsAlreadyRunningForModule(0x83000000u));
+    state.OnWorkerExit(0x83000000u, 0x4D530910u);
+    assert(!state.IsAlreadyRunningForModule(0x83000000u));
+    assert(state.TryBeginLaunch(0x82000000u, 0x00000166u));  // Returning to Aurora cleanly launches worker
+    state.EndLaunchFailure(0x82000000u, 0x00000166u);        // CreateThread failure clears running flag
+    assert(!state.IsAlreadyRunningForModule(0x82000000u));
+    puts("PASS: title worker state prevents duplicate spawns, ignores stale exits, and fast-paths active modules");
     return 0;
 }

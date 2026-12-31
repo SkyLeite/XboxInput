@@ -25,8 +25,22 @@ static void* g_xboxInputIsXbox1TitleId = nullptr; // XAM ordinal 447, optional U
 static PLDR_DATA_TABLE_ENTRY* g_xboxInputExecutableModule = nullptr; // Kernel data export 403.
 typedef PVOID(*xboxinput_header_field_t)(PVOID, DWORD);
 static xboxinput_header_field_t g_xboxInputHeaderField = nullptr; // Kernel export 299.
+typedef BOOL(*xboxinput_is_address_valid_t)(PVOID);
+static xboxinput_is_address_valid_t g_xboxInputIsAddressValid = nullptr; // Kernel export 191, optional safety guard.
 static volatile LONG g_xboxInputUiGateModule = 0;
 static volatile LONG g_xboxInputUiGatePhase = -1;
+
+static bool XboxInputSafeReadable(const void* address, size_t size) {
+	if (!address)
+		return false;
+	if (!g_xboxInputIsAddressValid)
+		return true;
+	if (!g_xboxInputIsAddressValid((PVOID)address))
+		return false;
+	if (size > 1 && !g_xboxInputIsAddressValid((PVOID)((const BYTE*)address + size - 1)))
+		return false;
+	return true;
+}
 
 extern "C" void* _ReturnAddress(void);
 #pragma intrinsic(_ReturnAddress)
@@ -271,8 +285,18 @@ static XboxInputLogEvent g_xboxInputLogEvents[XBOXINPUT_LOG_EVENT_COUNT];
 static volatile LONG g_xboxInputRemovedUserMask = 0;
 static volatile LONG g_xboxInputRemovedUiMask = 0;
 static volatile LONG g_xboxInputDisconnectedUiMask = 0;
-static volatile LONG g_xboxInputUiWorkerRunning = 0;
-static volatile LONG g_xboxInputUiWorkerTitle = 0;
+static volatile LONG g_xboxInputUiWorkerLock = 0;
+static XboxInputTitleUiWorkerState g_xboxInputUiWorkerState = { 0, 0, false };
+
+static void XboxInputAcquireUiWorkerLock() {
+	while (InterlockedCompareExchange(&g_xboxInputUiWorkerLock, 1, 0) != 0)
+		Sleep(0);
+}
+
+static void XboxInputReleaseUiWorkerLock() {
+	__sync();
+	InterlockedExchange(&g_xboxInputUiWorkerLock, 0);
+}
 static void XboxInputQueueLogEvent(DWORD type, DWORD value1, DWORD value2);
 static void XboxInputQueueLogEventEx(DWORD type, DWORD value1, DWORD value2,
 	DWORD value3, DWORD value4, DWORD value5);
@@ -2762,10 +2786,11 @@ static bool GipControllerFromUser(uint8_t user, GipControllerRef* result) {
 		return false;
 	result->kind = GIP_CONTROLLER_NONE;
 	result->session = 0;
-	if (XboxInputRuntimeIsReady(&g_gipRuntime) &&
-		g_gipRuntime.playerIndex == user) {
+	GipSessionSlot* primary = g_gipPrimarySession;
+	if (primary && XboxInputRuntimeIsReady(&primary->runtime) &&
+		primary->runtime.playerIndex == user) {
 		result->kind = GIP_CONTROLLER_PRIMARY;
-		result->session = g_gipPrimarySession;
+		result->session = primary;
 		return true;
 	}
 	for (int i = 0; i < GIP_MAX_SESSIONS; ++i) {
@@ -2785,10 +2810,11 @@ static bool GipControllerFromContext(uint32_t context, GipControllerRef* result)
 		return false;
 	result->kind = GIP_CONTROLLER_NONE;
 	result->session = 0;
-	if (XboxInputRuntimeIsReady(&g_gipRuntime) &&
-		g_gipRuntime.deviceContext == context) {
+	GipSessionSlot* primary = g_gipPrimarySession;
+	if (primary && XboxInputRuntimeIsReady(&primary->runtime) &&
+		primary->runtime.deviceContext == context) {
 		result->kind = GIP_CONTROLLER_PRIMARY;
-		result->session = g_gipPrimarySession;
+		result->session = primary;
 		return true;
 	}
 	for (int i = 0; i < GIP_MAX_SESSIONS; ++i) {
@@ -3197,10 +3223,16 @@ static void GipHandleTransfer(const BYTE* data, int len) {
 		case GIP_CMD_AUTHENTICATE:
 			break;
 
-		case GIP_CMD_VIRTUAL_KEY:
+		case GIP_CMD_VIRTUAL_KEY: {
+			bool pending = false;
 			XboxInputApplyGipGuidePayload(payload, (int)hdr.packetLength,
-				&g_gipRuntime.guideDown, &g_gipRuntime.guidePending);
+				&g_gipRuntime.guideDown, &pending);
+			if (pending) {
+				g_gipRuntime.guidePending = true;
+				InterlockedExchange(&g_gipRuntime.guidePendingFlag, 1);
+			}
 			break;
+		}
 
 		case GIP_CMD_INPUT:
 			if (GipParseGamepadInput(payload, (int)hdr.packetLength,
@@ -3308,10 +3340,16 @@ static void GipSessionHandleTransfer(GipSessionSlot* session, const BYTE* data, 
 				GipSessionRegisterWithXam(session);
 			}
 			break;
-		case GIP_CMD_VIRTUAL_KEY:
+		case GIP_CMD_VIRTUAL_KEY: {
+			bool pending = false;
 			XboxInputApplyGipGuidePayload(payload, (int)hdr.packetLength,
-				&session->runtime.guideDown, &session->runtime.guidePending);
+				&session->runtime.guideDown, &pending);
+			if (pending) {
+				session->runtime.guidePending = true;
+				InterlockedExchange(&session->runtime.guidePendingFlag, 1);
+			}
 			break;
+		}
 		case GIP_CMD_INPUT:
 			if (GipParseGamepadInput(payload, (int)hdr.packetLength,
 				&session->runtime.state)) {
@@ -4374,6 +4412,7 @@ NTSTATUS UsbdRemoveDeviceCompleteHook(deviceHandle* h) {
 			XboxInputRuntimeSetReady(&session->runtime, false);
 			session->runtime.stopping = true;
 			session->runtime.guidePending = false;
+			session->runtime.guidePendingFlag = 0;
 			session->outOpen = false;
 			GipStopOutput(session);
 			__sync();
@@ -4418,6 +4457,7 @@ NTSTATUS UsbdRemoveDeviceCompleteHook(deviceHandle* h) {
 		// allowing the passive rumble worker to observe this session again.
 		XboxInputRuntimeSetReady(&g_gipRuntime, false);
 		g_gipRuntime.stopping = true;
+		g_gipRuntime.guidePendingFlag = 0;
 		g_gipOutOpen = false;
 		GipStopOutput(g_gipPrimarySession);
 		__sync();
@@ -4725,32 +4765,26 @@ static NTSTATUS GipControllerReadState(const GipControllerRef* controller,
 	if (!controller || !inputData)
 		return ERROR_INVALID_PARAMETER;
 
-	GipGamepadState* state = 0;
-	bool* guidePending = 0;
-	uint32_t* lastGuideTick = 0;
-	uint32_t* nextPacket = 0;
-	uint8_t userIndex = 0xFF;
-	if (controller->session) {
-		state = &controller->session->runtime.state;
-		guidePending = &controller->session->runtime.guidePending;
-		lastGuideTick = &controller->session->runtime.lastGuideTick;
-		nextPacket = &controller->session->runtime.packetNumber;
-		userIndex = controller->session->runtime.playerIndex;
-	}
-	if (!state || !guidePending || !lastGuideTick || !nextPacket)
+	GipSessionSlot* session = controller->session;
+	if (!session || !XboxInputRuntimeIsReady(&session->runtime))
 		return ERROR_DEVICE_NOT_CONNECTED;
 
-	GipGamepadToXInput(state, inputData);
-	if (*guidePending && g_xboxInputConfig.guideButton) {
-		*guidePending = false;
+	const uint8_t userIndex = session->runtime.playerIndex;
+	if (userIndex >= 4)
+		return ERROR_DEVICE_NOT_CONNECTED;
+
+	GipGamepadToXInput(&session->runtime.state, inputData);
+	if (g_xboxInputConfig.guideButton &&
+		InterlockedCompareExchange(&session->runtime.guidePendingFlag, 0, 1) == 1) {
+		session->runtime.guidePending = false;
 		DWORD now = GetTickCount();
-		if (now - *lastGuideTick >= (DWORD)g_xboxInputConfig.guideCooldownMs) {
-			*lastGuideTick = now;
+		if ((DWORD)(now - session->runtime.lastGuideTick) >= (DWORD)g_xboxInputConfig.guideCooldownMs) {
+			session->runtime.lastGuideTick = now;
 			XamInputSendXenonButtonPress(userIndex);
 		}
 	}
 	if (packetNumber)
-		*packetNumber = ++(*nextPacket);
+		*packetNumber = ++session->runtime.packetNumber;
 	if (unk)
 		*unk = FALSE;
 	return STATUS_SUCCESS;
@@ -4794,26 +4828,53 @@ DWORD XamInputSetStateHook(DWORD user, DWORD flags, XINPUT_VIBRATION* vibration)
 }
 
 DWORD XamInputGetCapabilitiesExHook(DWORD unk, DWORD user, DWORD flags, XINPUT_CAPABILITIES_EX* capabilities) {
-	DWORD status = XamInputGetCapabilitiesDetour.GetOriginal<decltype(&XamInputGetCapabilitiesExHook)>()(unk, user, flags, capabilities);
+	const DWORD originalUser = user;
+	const bool explicitUser = (user & 0xFF) < 4;
+	if (explicitUser && capabilities) {
+		GipControllerRef controller;
+		if (GipControllerFromUser((uint8_t)user, &controller)) {
+			if (g_gipCapsLogged < 3) {
+				g_gipCapsLogged++;
+				XBOXINPUT_DBG("XBOXINPUT: XamInputGetCapabilitiesEx(user=%d) -> GAMEPAD\r\n", user);
+			}
+			const XboxInputControllerProfile* profile = GipControllerProfile(&controller);
+			const WORD vib = (profile && (profile->capabilities & XBOXINPUT_CAP_RUMBLE)) ? 0xFF : 0;
+			GipFillGamepadCaps(capabilities->Type, capabilities->SubType,
+				capabilities->Flags, capabilities->Gamepad);
+			capabilities->Vibration.wLeftMotorSpeed = vib;
+			capabilities->Vibration.wRightMotorSpeed = vib;
+			capabilities->unk1 = 0;
+			capabilities->unk2 = 0;
+			capabilities->unk3 = 0;
+			return ERROR_SUCCESS;
+		}
+	}
+
+	DWORD status = XamInputGetCapabilitiesDetour.GetOriginal<decltype(&XamInputGetCapabilitiesExHook)>()(unk, originalUser, flags, capabilities);
 
 	if ((user & 0xFF) == 0xFF)
 		user = 0;
 
 	if (!capabilities)
 		return status;
-	GipControllerRef controller;
-	if (GipControllerFromUser((uint8_t)user, &controller)) {
-		// Rate limited: the dash/game polls capabilities many times per second, and
-		// logging every call floods xbdm and hangs the console.
-		if (g_gipCapsLogged < 3) {
-			g_gipCapsLogged++;
-			XBOXINPUT_DBG("XBOXINPUT: XamInputGetCapabilitiesEx(user=%d) -> GAMEPAD\r\n", user);
+	if (status != ERROR_SUCCESS) {
+		GipControllerRef controller;
+		if (GipControllerFromUser((uint8_t)user, &controller)) {
+			if (g_gipCapsLogged < 3) {
+				g_gipCapsLogged++;
+				XBOXINPUT_DBG("XBOXINPUT: XamInputGetCapabilitiesEx(user=%d) -> GAMEPAD\r\n", user);
+			}
+			const XboxInputControllerProfile* profile = GipControllerProfile(&controller);
+			const WORD vib = (profile && (profile->capabilities & XBOXINPUT_CAP_RUMBLE)) ? 0xFF : 0;
+			GipFillGamepadCaps(capabilities->Type, capabilities->SubType,
+				capabilities->Flags, capabilities->Gamepad);
+			capabilities->Vibration.wLeftMotorSpeed = vib;
+			capabilities->Vibration.wRightMotorSpeed = vib;
+			capabilities->unk1 = 0;
+			capabilities->unk2 = 0;
+			capabilities->unk3 = 0;
+			return ERROR_SUCCESS;
 		}
-		GipFillGamepadCaps(capabilities->Type, capabilities->SubType,
-			capabilities->Flags, capabilities->Gamepad);
-		capabilities->Vibration.wLeftMotorSpeed = 0;
-		capabilities->Vibration.wRightMotorSpeed = 0;
-		return ERROR_SUCCESS;
 	}
 
 	if (status == ERROR_DEVICE_NOT_CONNECTED) {
@@ -4866,40 +4927,68 @@ DWORD XamInputGetCapabilitiesExHook(DWORD unk, DWORD user, DWORD flags, XINPUT_C
 // hiddriver360 agree on 402 and 685.
 //
 DWORD XamInputGetCapabilitiesHook(DWORD user, DWORD flags, XINPUT_CAPABILITIES* caps) {
+	const DWORD originalUser = user;
+	const bool explicitUser = (user & 0xFF) < 4;
+	if (explicitUser && caps) {
+		GipControllerRef controller;
+		if (GipControllerFromUser((uint8_t)user, &controller)) {
+			if (g_gipCaps2Logged < 3) {
+				g_gipCaps2Logged++;
+				XBOXINPUT_DBG("XBOXINPUT: XamInputGetCapabilities(user=%d flags=%d) -> GAMEPAD\r\n",
+					user, flags);
+			}
+			const XboxInputControllerProfile* profile = GipControllerProfile(&controller);
+			const WORD vib = (profile && (profile->capabilities & XBOXINPUT_CAP_RUMBLE)) ? 0xFF : 0;
+			GipFillGamepadCaps(caps->Type, caps->SubType, caps->Flags, caps->Gamepad);
+			caps->Vibration.wLeftMotorSpeed = vib;
+			caps->Vibration.wRightMotorSpeed = vib;
+			return ERROR_SUCCESS;
+		}
+	}
+
 	DWORD status = XamInputGetCapabilitiesDetour2
-		.GetOriginal<decltype(&XamInputGetCapabilitiesHook)>()(user, flags, caps);
+		.GetOriginal<decltype(&XamInputGetCapabilitiesHook)>()(originalUser, flags, caps);
 
 	if ((user & 0xFF) == 0xFF)
 		user = 0;
 	if (!caps)
 		return status;
-	GipControllerRef controller;
-	if (GipControllerFromUser((uint8_t)user, &controller)) {
-		if (g_gipCaps2Logged < 3) {
-			g_gipCaps2Logged++;
-			XBOXINPUT_DBG("XBOXINPUT: XamInputGetCapabilities(user=%d flags=%d) -> GAMEPAD\r\n",
-				user, flags);
+	if (status != ERROR_SUCCESS) {
+		GipControllerRef controller;
+		if (GipControllerFromUser((uint8_t)user, &controller)) {
+			if (g_gipCaps2Logged < 3) {
+				g_gipCaps2Logged++;
+				XBOXINPUT_DBG("XBOXINPUT: XamInputGetCapabilities(user=%d flags=%d) -> GAMEPAD\r\n",
+					user, flags);
+			}
+			const XboxInputControllerProfile* profile = GipControllerProfile(&controller);
+			const WORD vib = (profile && (profile->capabilities & XBOXINPUT_CAP_RUMBLE)) ? 0xFF : 0;
+			GipFillGamepadCaps(caps->Type, caps->SubType, caps->Flags, caps->Gamepad);
+			caps->Vibration.wLeftMotorSpeed = vib;
+			caps->Vibration.wRightMotorSpeed = vib;
+			return ERROR_SUCCESS;
 		}
-		GipFillGamepadCaps(caps->Type, caps->SubType, caps->Flags, caps->Gamepad);
-		caps->Vibration.wLeftMotorSpeed = 0;
-		caps->Vibration.wRightMotorSpeed = 0;
-		return ERROR_SUCCESS;
 	}
 	return status;
 }
 
-// Deliberately API-free: known XeFu and unknown/transitional module names must
-// return before process/title/header queries, logging or thread creation.
-// This is a sampled exclusion, not a loader lock or an atomic title handover.
+// Deliberately API-free (aside from optional MmIsAddressValid page validation):
+// known XeFu and unknown/transitional module names must return before
+// process/title/header queries, logging or thread creation.
 static bool XboxInputReadTitleUiModuleName(PLDR_DATA_TABLE_ENTRY* moduleOut,
 	DWORD* namePrefixOut) {
-	PLDR_DATA_TABLE_ENTRY module = g_xboxInputExecutableModule
-		? *g_xboxInputExecutableModule : nullptr;
-	if (!module || !module->BaseDllName.Buffer || module->BaseDllName.Length == 0 ||
-		module->BaseDllName.Length > 512 || (module->BaseDllName.Length & 1) != 0)
+	if (!XboxInputSafeReadable(g_xboxInputExecutableModule, sizeof(PLDR_DATA_TABLE_ENTRY)))
 		return false;
+	PLDR_DATA_TABLE_ENTRY module = *g_xboxInputExecutableModule;
+	if (!XboxInputSafeReadable(module, sizeof(LDR_DATA_TABLE_ENTRY)))
+		return false;
+	const USHORT byteLength = module->BaseDllName.Length;
 	const WCHAR* name = module->BaseDllName.Buffer;
-	const unsigned int count = module->BaseDllName.Length / sizeof(WCHAR);
+	if (!name || byteLength == 0 || byteLength > 512 || (byteLength & 1) != 0)
+		return false;
+	if (!XboxInputSafeReadable(name, byteLength))
+		return false;
+	const unsigned int count = byteLength / sizeof(WCHAR);
 	if (!XboxInputTitleUiNativeModuleNameAllowed(name, count))
 		return false;
 	if (moduleOut)
@@ -4915,6 +5004,14 @@ static bool XboxInputReadTitleUiModuleName(PLDR_DATA_TABLE_ENTRY* moduleOut,
 
 static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 	DWORD workerTitle = (DWORD)(ULONG_PTR)parameter;
+	DWORD workerModule = 0;
+	XboxInputAcquireUiWorkerLock();
+	if (g_xboxInputUiWorkerState.activeTitle == workerTitle)
+		workerModule = g_xboxInputUiWorkerState.activeModule;
+	XboxInputReleaseUiWorkerLock();
+	if (workerModule == 0)
+		return 0;
+
 	typedef DWORD(*xam_get_current_title_id_t)(void);
 	bool notificationActive = false;
 	bool cancellationIssued = false;
@@ -4922,7 +5019,9 @@ static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 	LONG pendingRemoved = 0;
 	BOOL savedShow = TRUE, savedMovie = TRUE, savedSound = TRUE, savedIptv = TRUE;
 	for (;;) {
-		if (!XboxInputReadTitleUiModuleName(nullptr, nullptr) ||
+		PLDR_DATA_TABLE_ENTRY currentModule = nullptr;
+		if (!XboxInputReadTitleUiModuleName(&currentModule, nullptr) ||
+			(DWORD)(ULONG_PTR)currentModule != workerModule ||
 			!XamGetCurrentTitleIdPtr ||
 			((xam_get_current_title_id_t)XamGetCurrentTitleIdPtr)() != workerTitle)
 			break;
@@ -4987,8 +5086,9 @@ static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 			Sleep(delay);
 		}
 	}
-	if ((DWORD)g_xboxInputUiWorkerTitle == workerTitle)
-		InterlockedExchange(&g_xboxInputUiWorkerRunning, 0);
+	XboxInputAcquireUiWorkerLock();
+	g_xboxInputUiWorkerState.OnWorkerExit(workerModule, workerTitle);
+	XboxInputReleaseUiWorkerLock();
 	return 0;
 }
 
@@ -5006,16 +5106,21 @@ static void XboxInputEnsureTitleUiWorker() {
 	DWORD namePrefix = 0;
 	if (!XboxInputReadTitleUiModuleName(&module, &namePrefix))
 		return;
+	const DWORD moduleAddress = (DWORD)(ULONG_PTR)module;
+	// Fast path: once a worker is already running for this exact loaded module,
+	// avoid calling kernel/XAM helpers on every XInputGetState frame (~240 Hz).
+	if (g_xboxInputUiWorkerState.IsAlreadyRunningForModule(moduleAddress))
+		return;
 	if (!XamGetCurrentTitleIdPtr || KeGetCurrentProcessType() != PROC_USER)
 		return;
 	// Only a recognised non-emulator name reaches process/header/title helpers.
-	DWORD moduleAddress = (DWORD)(ULONG_PTR)module;
 	DWORD executableTitle = 0;
 	bool metadataAvailable = false, emulatorName = false;
-	if (module->XexHeaderBase && g_xboxInputHeaderField) {
+	if (module->XexHeaderBase && g_xboxInputHeaderField &&
+		XboxInputSafeReadable(module->XexHeaderBase, 0x20)) {
 		PXEX_EXECUTION_ID id = (PXEX_EXECUTION_ID)g_xboxInputHeaderField(
 			module->XexHeaderBase, XEX_HEADER_EXECUTION_ID);
-		if (id) {
+		if (XboxInputSafeReadable(id, sizeof(XEX_EXECUTION_ID))) {
 			executableTitle = id->TitleID;
 			metadataAvailable = true;
 		}
@@ -5038,13 +5143,13 @@ static void XboxInputEnsureTitleUiWorker() {
 		return;
 	}
 	XboxInputLogUiGate(0, executableTitle, title, moduleAddress, namePrefix);
-	if ((DWORD)g_xboxInputUiWorkerTitle != title) {
-		InterlockedExchange(&g_xboxInputUiWorkerTitle, (LONG)title);
-		InterlockedExchange(&g_xboxInputUiWorkerRunning, 0);
-	}
-	if (InterlockedCompareExchange(&g_xboxInputUiWorkerRunning, 1, 0) != 0)
+	XboxInputAcquireUiWorkerLock();
+	const bool shouldLaunch = g_xboxInputUiWorkerState.TryBeginLaunch(moduleAddress, title);
+	XboxInputReleaseUiWorkerLock();
+	if (!shouldLaunch)
 		return;
-	HANDLE thread = CreateThread(0, 0,
+	// Explicit 16 KB stack keeps memory impact minimal in homebrew dashboards like Aurora.
+	HANDLE thread = CreateThread(0, 16384,
 		(LPTHREAD_START_ROUTINE)XboxInputTitleUiWorker,
 		(PVOID)(ULONG_PTR)title, 0, 0);
 	if (thread) {
@@ -5052,8 +5157,11 @@ static void XboxInputEnsureTitleUiWorker() {
 			executableTitle, title, moduleAddress, namePrefix);
 		CloseHandle(thread);
 	}
-	else
-		InterlockedExchange(&g_xboxInputUiWorkerRunning, 0);
+	else {
+		XboxInputAcquireUiWorkerLock();
+		g_xboxInputUiWorkerState.EndLaunchFailure(moduleAddress, title);
+		XboxInputReleaseUiWorkerLock();
+	}
 }
 
 // Lazily establish a title-owned watcher while the game is still polling.
@@ -5070,7 +5178,7 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 	if (GipControllerFromContext(dwDeviceContext, &controller))
 		return GipControllerReadState(&controller, pdwPacketNumber, pInputData, unk);
 
-	if (dwDeviceContext >= 0x0000000010000005) {
+	if (dwDeviceContext >= 0x0000000010000005u && dwDeviceContext < 0x0000000010000009u) {
 		if (!pInputData)
 			return ERROR_INVALID_PARAMETER;
 
@@ -5089,7 +5197,7 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 		}
 
 		if (!c)
-			return ERROR_INVALID_PARAMETER;
+			return ERROR_DEVICE_NOT_CONNECTED;
 
 		if (b.xbox) {
 			DWORD now = GetTickCount();
@@ -5214,6 +5322,7 @@ bool initFunctionPointers() {
 	// Optional exports used only to guard the title-owned UI/config worker.
 	XexGetProcedureAddress(kernelHandle, 403, (PVOID*)&g_xboxInputExecutableModule);
 	XexGetProcedureAddress(kernelHandle, 299, (PVOID*)&g_xboxInputHeaderField);
+	XexGetProcedureAddress(kernelHandle, 191, (PVOID*)&g_xboxInputIsAddressValid);
 
 	// Ordinals cross-checked against Xenia's export table
 	// (refs/xenia/src/xenia/kernel/xam/xam_table.inc:197-199, 481).

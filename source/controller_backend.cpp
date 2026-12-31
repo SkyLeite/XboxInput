@@ -221,6 +221,7 @@ void XboxInputRetireRuntime(XboxInputControllerRuntime* runtime) {
 	runtime->deviceContext = 0;
 	runtime->guideDown = false;
 	runtime->guidePending = false;
+	runtime->guidePendingFlag = 0;
 	runtime->stopping = true;
 	XboxInputResetNormalizedState(&runtime->state);
 }

@@ -139,6 +139,7 @@ struct XboxInputControllerRuntime {
 	uint32_t packetNumber;
 	bool guideDown;
 	bool guidePending;
+	volatile LONG guidePendingFlag;
 	uint32_t lastGuideTick;
 	bool stopping;
 };
