@@ -1,0 +1,8 @@
+# Retail DashLaunch system module manifest for xenon-forge / xex-link.
+# Matches source/xex.xml (0x81F00000, compressed SysDLL) + retail encryption.
+load_address = 0x81F00000
+version = "2.0.17559.0"
+base_version = "2.0.17559.0"
+module_flags = ["DLL"]
+compress = true
+encrypt = "retail"

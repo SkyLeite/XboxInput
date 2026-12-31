@@ -1,0 +1,43 @@
+load("@xbox360//buck:xex.bzl", "xbox360_system_module")
+
+xbox360_system_module(
+    name = "XboxInput",
+    out = "XboxInput.xex",
+    srcs = [
+        "source/main.cpp",
+        "source/Detours.cpp",
+        "source/controller_backend.cpp",
+        "source/gip_gamepad_parser.cpp",
+        "source/gamepad_mapping.cpp",
+    ],
+    private_headers = [
+        "source/Detours.h",
+        "source/controller_backend.h",
+        "source/gamepad_mapping.h",
+        "source/gip_gamepad_parser.h",
+        "source/gip_input_readiness.h",
+        "source/gip_output_policy.h",
+        "source/gip_output_queue.h",
+        "source/gip_output_trace.h",
+        "source/gip_output_transport.inl",
+        "source/gip_protocol.h",
+        "source/gip_read_resilience.h",
+        "source/gip_session_policy.h",
+        "source/title_worker_policy.h",
+        "source/usb.h",
+        "source/xboxinput_config.h",
+        "source/xenon_forge_compat.h",
+    ],
+    compiler_flags = [
+        "-fshort-wchar",
+        "-fno-c++-static-destructors",
+        "-DNDEBUG",
+        "-D_XBOX",
+        "-DXBOXINPUT_XENON_FORGE",
+        "-DXBOXINPUT_GIP_ONLY",
+        "-DXBOXINPUT_NO_USB_RESET",
+        "-DXBOXINPUT_NO_NOTIFY_PATCH",
+        "-DXBOXINPUT_KEEP_DRIVER",
+    ],
+    manifest = "xex.toml",
+)

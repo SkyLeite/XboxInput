@@ -16,3 +16,8 @@ dist/
 ipch/
 XboxInput.ini
 XboxInput.reload
+.tools/
+.buckconfig.local
+buck-out/
+build/
+tests/out/
