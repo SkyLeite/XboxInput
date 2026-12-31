@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Host Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run native C++ and integration tests
+        run: make test
+
+  build-xex:
+    name: Build Retail XEX (Xenon Forge)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache DotSlash and Buck2 tools
+        uses: actions/cache@v4
+        with:
+          path: .tools
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bootstrap.sh', 'toolchains/buck2') }}
+
+      - name: Build XboxInput.xex
+        run: make xex
+
+      - name: Verify XEX2 header and generate SHA-256 checksum
+        run: |
+          test -s build/XboxInput.xex
+          magic="$(od -An -tx1 -N4 build/XboxInput.xex | tr -d ' \n')"
+          echo "XEX magic: $magic"
+          test "$magic" = "58455832"
+          (cd build && sha256sum XboxInput.xex | tee XboxInput.xex.sha256)
+          ls -lh build/XboxInput.xex
+
+      - name: Upload XboxInput.xex artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XboxInput-xex
+          path: |
+            build/XboxInput.xex
+            build/XboxInput.xex.sha256
+          retention-days: 14
