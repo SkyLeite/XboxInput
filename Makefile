@@ -8,14 +8,18 @@ DEV_TARGET ?= //:XboxInput?ppc64-ilp32
 all: xex
 
 xex:
-	@mkdir -p "$(BUILD_DIR)"
-	@out=$$("$(BUCK2)" build '$(TARGET)' --show-simple-output | tail -n 1); \
+	@set -e; mkdir -p "$(BUILD_DIR)"; \
+	out=$$("$(BUCK2)" build '$(TARGET)' --show-simple-output); \
+	out=$$(printf '%s\n' "$$out" | tail -n 1); \
+	test -n "$$out" && test -f "$$out"; \
 	cp -f "$$out" "$(BUILD_DIR)/XboxInput.xex"; \
 	echo "Built $(BUILD_DIR)/XboxInput.xex"
 
 dev:
-	@mkdir -p "$(BUILD_DIR)"
-	@out=$$("$(BUCK2)" build '$(DEV_TARGET)' --show-simple-output | tail -n 1); \
+	@set -e; mkdir -p "$(BUILD_DIR)"; \
+	out=$$("$(BUCK2)" build '$(DEV_TARGET)' --show-simple-output); \
+	out=$$(printf '%s\n' "$$out" | tail -n 1); \
+	test -n "$$out" && test -f "$$out"; \
 	cp -f "$$out" "$(BUILD_DIR)/XboxInput-dev.xex"; \
 	echo "Built $(BUILD_DIR)/XboxInput-dev.xex"
 

@@ -21,3 +21,4 @@ XboxInput.reload
 buck-out/
 build/
 tests/out/
+.DS_Store

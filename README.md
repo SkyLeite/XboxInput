@@ -39,7 +39,9 @@ If you're still having problems, check if there are any firmware updates availab
 Tested working with Xbox One S controller and Xbox Series Controller on an RGH 3 Console
 ## Building
 See `BUILDING.md`.
-This project requires the Xbox 360 XDK and Visual Studio 2010. 
+You can build a retail `XboxInput.xex` natively on macOS, Linux, or Windows using
+Xenon Forge (`make xex`, no Wine or Microsoft XDK required), or on Windows with
+Visual Studio 2010 and the Xbox 360 XDK.
 
 ## Credits
 Thanks to EnTim23 who made the Hiddriver360 project and helped provide the backend virtual controller configuration and mapping https://github.com/EinTim23/hiddriver360
