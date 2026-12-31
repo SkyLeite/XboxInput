@@ -1,10 +1,14 @@
 #ifndef XBOXINPUT_CONFIG_H
 #define XBOXINPUT_CONFIG_H
 
+#ifdef XBOXINPUT_XENON_FORGE
+#include "xenon_forge_compat.h"
+#else
 #include <xtl.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#endif
 #include "gamepad_mapping.h"
 
 #define XBOXINPUT_CFG_FILENAME        "XboxInput.ini"

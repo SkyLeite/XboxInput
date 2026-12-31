@@ -1,7 +1,11 @@
 #ifndef XBOXINPUT_GIP_PROTOCOL_H
 #define XBOXINPUT_GIP_PROTOCOL_H
 
+#ifdef XBOXINPUT_XENON_FORGE
+#include "xenon_forge_compat.h"
+#else
 #include <xtl.h>
+#endif
 #include <stdint.h>
 #include <string.h>
 #include "controller_backend.h"

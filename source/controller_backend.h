@@ -1,6 +1,10 @@
 #pragma once
 
+#ifdef XBOXINPUT_XENON_FORGE
+#include "xenon_forge_compat.h"
+#else
 #include <xtl.h>
+#endif
 #include <stdint.h>
 
 // Transport and device policy live here; USB execution stays in the transport

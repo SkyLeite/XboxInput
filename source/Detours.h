@@ -6,7 +6,11 @@
 #ifndef DETOUR_H
 #define DETOUR_H
 
+#ifdef XBOXINPUT_XENON_FORGE
+#include "xenon_forge_compat.h"
+#else
 #include <xtl.h>
+#endif
 #include <stdint.h>
 
 #define MASK_N_BITS(N) ( ( 1 << ( N ) ) - 1 )
@@ -290,7 +294,11 @@ public:
 			__dcbst(0, (void*)line);
 		}
 		__sync();
+#ifdef XBOXINPUT_XENON_FORGE
+		__isync();
+#else
 		__emit(0x4C00012C); // isync
+#endif
 	}
 
 	bool Install()
@@ -382,8 +390,14 @@ private:
 	// Shared
 	//
 	// The secret to getting the hooks to work inside the OG xbox emulator is by placing the trampolines and all dynamically allocated code inside a section thats trusted by the hypervisor
+#ifdef XBOXINPUT_XENON_FORGE
+	static BYTE TrampolineBuffer[200 * 20];
+	static_assert(sizeof(TrampolineBuffer) == 4000,
+		"Update .space in Detours.cpp to match TrampolineBuffer");
+#else
 	#pragma section(".text", read, execute)
 	__declspec(allocate(".text")) static BYTE TrampolineBuffer[200 * 20];
+#endif
 	static SIZE_T TrampolineSize;
 };
 

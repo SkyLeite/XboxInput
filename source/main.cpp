@@ -1,3 +1,6 @@
+#ifdef XBOXINPUT_XENON_FORGE
+#include "xenon_forge_compat.h"
+#else
 #include <xtl.h>
 #include <xkelib.h>
 #include <string>
@@ -9,10 +12,13 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
+#endif
 #include "Detours.h"
+#ifndef XBOXINPUT_GIP_ONLY
 #include "hid_parser.h"
-#include "usb.h"
 #include "mapping.h"
+#endif
+#include "usb.h"
 #include "gip_protocol.h"
 #include "gip_output_queue.h"
 #include "gip_output_trace.h"
@@ -22,6 +28,21 @@
 #include "gip_session_policy.h"
 #include "xboxinput_config.h"
 #include "title_worker_policy.h"
+
+#ifdef XBOXINPUT_XENON_FORGE
+#define XBOXINPUT_ALIGN(n) __attribute__((aligned(n)))
+static inline USHORT XboxInputKernelBuild() { return XboxKrnlVersion.Build; }
+static inline DWORD XboxInputNotifyBroadcast(DWORD id, DWORD param) {
+	XNotifyBroadcast(id, param);
+	return 0;
+}
+#else
+#define XBOXINPUT_ALIGN(n) __declspec(align(n))
+static inline USHORT XboxInputKernelBuild() { return XboxKrnlVersion->Build; }
+static inline DWORD XboxInputNotifyBroadcast(DWORD id, DWORD param) {
+	return XNotifyBroadcast(id, param);
+}
+#endif
 
 static void* g_xboxInputIsXbox1TitleId = nullptr; // XAM ordinal 447, optional UI only.
 static PLDR_DATA_TABLE_ENTRY* g_xboxInputExecutableModule = nullptr; // Kernel data export 403.
@@ -44,8 +65,10 @@ static bool XboxInputSafeReadable(const void* address, size_t size) {
 	return true;
 }
 
+#ifndef XBOXINPUT_XENON_FORGE
 extern "C" void* _ReturnAddress(void);
 #pragma intrinsic(_ReturnAddress)
+#endif
 
 // ---------------------------------------------------------------------------
 // Additive diagnostic build ladder retained for controlled fault isolation.
@@ -365,7 +388,7 @@ static void XboxInputProcessControllerNotifications() {
 	LONG connected = InterlockedExchange(&g_xboxInputConnectedUserMask, 0);
 	LONG removed = InterlockedExchange(&g_xboxInputRemovedUserMask, 0);
 	DWORD broadcastResult = (connected || removed)
-		? XNotifyBroadcast(XN_SYS_INPUTDEVICESCHANGED, 0)
+		? XboxInputNotifyBroadcast(XN_SYS_INPUTDEVICESCHANGED, 0)
 		: 0;
 	for (BYTE user = 0; user < 4; ++user) {
 		if (connected & (1u << user)) {
@@ -768,7 +791,7 @@ static void XboxInputRestoreWgcDescriptorCheck() {
 	const DWORD kXeUnshackleOpcode = 0x48000010;
 	const DWORD kRetail17559Opcode = 0x409A0010;
 
-	if (XboxKrnlVersion->Build != 17559)
+	if (XboxInputKernelBuild() != 17559)
 		return;
 
 	volatile DWORD* instruction = (volatile DWORD*)kWgcMatchAddress;
@@ -798,15 +821,24 @@ uint16_t swap_endianness_16(uint16_t val) {
 BOOL IsTrayOpen() {
 	BYTE Input[0x10] = { 0 }, Output[0x10] = { 0 };
 	Input[0] = 0xA;
+#ifdef XBOXINPUT_XENON_FORGE
+	HalSendSMCMessage((PSMC_MESSAGE)Input, (PSMC_MESSAGE)Output);
+#else
 	HalSendSMCMessage(Input, Output);
+#endif
 	return (Output[1] == 0x60);
 }
 
 // This console likes to kill non system threads on title switches
 HANDLE MakeThread(LPTHREAD_START_ROUTINE Address, PVOID arg) {
 	HANDLE Handle = 0;
+#ifdef XBOXINPUT_XENON_FORGE
+	NTSTATUS status = ExCreateThread(&Handle, 0, 0, nullptr, (PKSTART_ROUTINE)Address, arg,
+		(EX_CREATE_FLAG_SUSPENDED | EX_CREATE_FLAG_SYSTEM | 0x18000424));
+#else
 	NTSTATUS status = ExCreateThread(&Handle, 0, 0, XapiThreadStartup, Address, arg,
 		(EX_CREATE_FLAG_SUSPENDED | EX_CREATE_FLAG_SYSTEM | 0x18000424));
+#endif
 	if (status < 0 || !Handle) {
 		DbgPrint("XBOXINPUT: ExCreateThread failed status=%08X handle=%p\r\n", status, Handle);
 		return NULL;
@@ -950,7 +982,7 @@ static DWORD XboxInputLogThread(PVOID) {
 			LONG pathIndex = g_xboxInputLogPathIndex;
 			fprintf(file, "XboxInput detailed diagnostic log\r\n");
 			fprintf(file, "build=%s %s kernel=%u ladder=%u\r\n",
-				__DATE__, __TIME__, XboxKrnlVersion->Build,
+				__DATE__, __TIME__, XboxInputKernelBuild(),
 				(DWORD)XBOXINPUT_BUILD_LEVEL);
 			fprintf(file, "diagnostics=og-test31-early-emulator-bypass titleUiWorkerStartup=early-name-gated workerAndCleanupGate=1 liveConfigReload=disabled detailedOutputTrace=%u suppressRuntimeRumble=%u forceZeroWireRumble=%u startupOutput=unchanged rumbleDelayMs=%u\r\n",
 				(DWORD)XBOXINPUT_DETAILED_OUTPUT_TRACE, (DWORD)XBOXINPUT_SUPPRESS_RUNTIME_RUMBLE, (DWORD)XBOXINPUT_FORCE_ZERO_WIRE_RUMBLE,
@@ -1263,7 +1295,7 @@ struct UsbControlTrb {
 };
 
 struct deviceHandle;
-struct __declspec(align(2)) HidControllerExtension
+struct XBOXINPUT_ALIGN(2) HidControllerExtension
 {
 	deviceHandle* deviceHandle;
 	UsbTrb interruptTrb;
@@ -1463,7 +1495,7 @@ enum NINTENDO_HANDSHAKE_STATE {
 	HANDSHAKE,
 	DONE
 };
-struct Controller {
+struct XBOXINPUT_ALIGN(4) Controller {
 	deviceHandle* deviceHandle;
 	HidControllerExtension* controllerDriver;
 	ButtonsReport currentState;
@@ -1472,17 +1504,20 @@ struct Controller {
 	uint16_t vendorId;
 	uint16_t productId;
 	uint32_t packetNumber;
+#ifndef XBOXINPUT_GIP_ONLY
 	HID_ReportInfo_t* reportInfo;
 	uint8_t reportId;
 	void* reportData;
 	const HidDeviceMapping* map;
+#endif
 
 	// for nintendo specific handshake
 	NINTENDO_HANDSHAKE_STATE nintendo_handshake_state;
 	UsbTrb interruptTrb;
-} __declspec(align(4));
+};
 
-struct MappingState {
+#ifndef XBOXINPUT_GIP_ONLY
+struct XBOXINPUT_ALIGN(4) MappingState {
 	volatile bool active;
 	volatile uint8_t pressedButtonIdx;
 	volatile int16_t axisValues[6];
@@ -1493,9 +1528,11 @@ struct MappingState {
 	uint8_t availableButtonCount;
 	volatile uint8_t previousPressedButtonIdx;
 	volatile uint32_t holdCount;
-} __declspec(align(4));
+};
+#endif
 
 Controller connectedControllers[4];
+#ifndef XBOXINPUT_GIP_ONLY
 Controller c;
 usb_hid_descriptor hidDescriptorBuffer;
 int globalIndex = -1;
@@ -1553,6 +1590,7 @@ uint8_t FindGamepadReportId(HID_ReportInfo_t* info) {
 	}
 	return 0;
 }
+#endif // !XBOXINPUT_GIP_ONLY
 
 // Returns UsbdQueueAsyncTransfer's status. It used to be discarded, which meant a
 // control transfer that was never accepted looked identical to one that was accepted
@@ -1598,6 +1636,7 @@ int32_t noopCompleteHandler(DWORD deviceHandle, int32_t status) {
 	return 0;
 }
 
+#ifndef XBOXINPUT_GIP_ONLY
 int32_t setConfigurationComplete(DWORD deviceHandle, int32_t status) {
 	HidControllerExtension* controllerDriver = (HidControllerExtension*)((BYTE*)deviceHandle - 36);
 
@@ -2411,6 +2450,7 @@ int HidRemoveDeviceHook(deviceHandle* deviceHandle2) {
 		return 0;
 	}
 }
+#endif // !XBOXINPUT_GIP_ONLY
 
 // ---------------------------------------------------------------------------
 // Phase 0.5 "kill test" instrumentation.
@@ -4884,6 +4924,7 @@ static void InstallUsbProbes() {
 	}
 }
 
+#ifndef XBOXINPUT_GIP_ONLY
 int reportData = 0;
 int HidAddDeviceHook(deviceHandle* deviceHandle) {
 	DbgPrint("EINTIM: HID add device %p\n", deviceHandle);
@@ -4990,6 +5031,7 @@ int HidAddDeviceHook(deviceHandle* deviceHandle) {
 		interface_descriptor ? interface_descriptor->bInterfaceProtocol : 0xFF);
 	return HidAddDeviceDetour.GetOriginal<decltype(&HidAddDeviceHook)>()(deviceHandle);
 }
+#endif // !XBOXINPUT_GIP_ONLY
 
 static void GipControllerSendRumble(const GipControllerRef* controller,
 	BYTE left, BYTE right) {
@@ -5803,15 +5845,15 @@ static DWORD XboxInputInitializeThread(PVOID) {
 		XBOXINPUT_LOG("XBOXINPUT: *** XboxInput GIP driver loaded - built " __DATE__ " " __TIME__ " ***\r\n");
 		BOOL trayOpen = IsTrayOpen();
 		XBOXINPUT_LOG("XBOXINPUT: kernel build %d, tray open = %d\r\n",
-			XboxKrnlVersion->Build, trayOpen ? 1 : 0);
+			XboxInputKernelBuild(), trayOpen ? 1 : 0);
 		XboxInputQueueLogEvent(XBOXINPUT_LOG_INIT_STEP, XBOXINPUT_INIT_ENVIRONMENT,
-			((XboxKrnlVersion->Build & 0xFFFF) << 16) | (trayOpen ? 1 : 0));
+			((XboxInputKernelBuild() & 0xFFFF) << 16) | (trayOpen ? 1 : 0));
 
-		if ((XboxKrnlVersion->Build != 17559 && XboxKrnlVersion->Build != 17489) || trayOpen) {
+		if ((XboxInputKernelBuild() != 17559 && XboxInputKernelBuild() != 17489) || trayOpen) {
 			XBOXINPUT_LOG("XBOXINPUT: ABORTING - unsupported kernel build or disc tray open\r\n");
 			DbgPrint("EINTIM: Only 17559 and 17489 dashboards are currently supported or the disk tray is open. Aborting launch...\n");
 			XboxInputQueueLogEvent(XBOXINPUT_LOG_INIT_STEP, XBOXINPUT_INIT_ABORT_UNSUPPORTED,
-				((XboxKrnlVersion->Build & 0xFFFF) << 16) | (trayOpen ? 1 : 0));
+				((XboxInputKernelBuild() & 0xFFFF) << 16) | (trayOpen ? 1 : 0));
 			// Stay resident but inert so the logger can explain the safe abort.
 			return TRUE;
 		}
@@ -5992,7 +6034,7 @@ static DWORD XboxInputInitializeThread(PVOID) {
 	return 0;
 }
 
-BOOL APIENTRY DllMain(HANDLE Handle, DWORD Reason, PVOID Reserved) {
+extern "C" BOOL APIENTRY DllMain(HANDLE Handle, DWORD Reason, PVOID Reserved) {
 	UNREFERENCED_PARAMETER(Handle);
 	UNREFERENCED_PARAMETER(Reserved);
 	if (Reason == DLL_PROCESS_ATTACH) {

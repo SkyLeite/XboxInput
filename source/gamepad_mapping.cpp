@@ -1,6 +1,8 @@
 #include "gamepad_mapping.h"
 #include <string.h>
-#ifdef _XBOX
+#ifdef XBOXINPUT_XENON_FORGE
+#include "xenon_forge_compat.h"
+#elif defined(_XBOX)
 #include <xtl.h>
 #endif
 
