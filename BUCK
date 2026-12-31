@@ -29,6 +29,8 @@ xbox360_system_module(
         "source/xenon_forge_compat.h",
     ],
     compiler_flags = [
+        "-ffreestanding",
+        "-nostdlibinc",
         "-fshort-wchar",
         "-fno-c++-static-destructors",
         "-DNDEBUG",
