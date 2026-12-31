@@ -2,13 +2,64 @@
 #define XBOXINPUT_TITLE_WORKER_POLICY_H
 
 static bool XboxInputTitleUiModuleAllowed(bool metadataAvailable,
-    bool emulatorName, unsigned int executableTitle) {
-    return metadataAvailable && !emulatorName && executableTitle != 0 &&
-        executableTitle != 0xFFFE07D2u;
+    bool emulatorName, unsigned int executableTitle,
+    bool allowZeroTitleDashboard = false) {
+    return !emulatorName &&
+        (allowZeroTitleDashboard ||
+         (metadataAvailable && executableTitle != 0 &&
+          executableTitle != 0xFFFE07D2u));
 }
 
 static unsigned int XboxInputModuleLower(unsigned int ch) {
     return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
+}
+
+template <typename CharT>
+static bool XboxInputLeafStartsWithCI(const CharT* leaf, unsigned int length,
+    const char* prefix) {
+    unsigned int i = 0;
+    for (; prefix[i]; ++i) {
+        if (i >= length)
+            return false;
+        if (XboxInputModuleLower((unsigned int)leaf[i]) !=
+            XboxInputModuleLower((unsigned int)(unsigned char)prefix[i]))
+            return false;
+    }
+    return true;
+}
+
+template <typename CharT>
+static bool XboxInputLeafEndsWithXexCI(const CharT* leaf, unsigned int length) {
+    return length >= 4 &&
+        leaf[length - 4] == '.' &&
+        XboxInputModuleLower((unsigned int)leaf[length - 3]) == 'x' &&
+        XboxInputModuleLower((unsigned int)leaf[length - 2]) == 'e' &&
+        XboxInputModuleLower((unsigned int)leaf[length - 1]) == 'x';
+}
+
+// Known native Xbox 360 homebrew dashboards whose XEX execution header carries
+// TitleID == 0x00000000 or omits XEX_HEADER_EXECUTION_ID (verified on hardware:
+// Aurora.xex reports executableTitle=00000000 and xamTitle=00000000). Strictly
+// allowlisted by leaf filename so transitional/unknown/emulator contexts stay
+// excluded.
+template <typename CharT>
+static bool XboxInputIsKnownZeroTitleDashboardName(const CharT* name,
+    unsigned int count) {
+    if (!name || count == 0 || count > 256) return false;
+    while (count > 0 && name[count - 1] == 0)
+        --count;
+    if (count == 0) return false;
+    unsigned int start = 0;
+    for (unsigned int i = 0; i < count; ++i)
+        if (name[i] == '/' || name[i] == '\\') start = i + 1;
+    const unsigned int length = count - start;
+    const CharT* leaf = name + start;
+    if (!XboxInputLeafEndsWithXexCI(leaf, length))
+        return false;
+    return XboxInputLeafStartsWithCI(leaf, length, "aurora") ||
+        XboxInputLeafStartsWithCI(leaf, length, "freestyle") ||
+        XboxInputLeafStartsWithCI(leaf, length, "fsd") ||
+        XboxInputLeafStartsWithCI(leaf, length, "xexmenu");
 }
 
 // Counted Unicode name, no terminator required and no allocation or loader call.
@@ -56,9 +107,22 @@ static unsigned int XboxInputTitleUiCleanupDelay(unsigned int elapsed) {
 // and an unknown/transitional title. No title-owned thread may start there.
 // If the classifier is unavailable, disable only this optional UI facility.
 static bool XboxInputTitleUiWorkerAllowed(unsigned int title,
-    bool classifierAvailable, bool xbox1Title) {
-    return classifierAvailable && title != 0 && title != 0xFFFE07D2u &&
+    bool classifierAvailable, bool xbox1Title,
+    bool allowZeroTitleDashboard = false) {
+    return classifierAvailable &&
+        (title != 0 || allowZeroTitleDashboard) &&
+        title != 0xFFFE07D2u &&
         !xbox1Title;
+}
+
+// Original Xbox titles always carry a non-zero 2-character ASCII publisher code
+// in the upper 16 bits (e.g. 0x4D53xxxx = 'MS'). Homebrew dashboards such as
+// Aurora (0x00000000 / 0x00000166) and Freestyle (0x00000167) use a zero upper
+// 16-bit prefix whose low 16 bits fall below 0x07D0, which retail
+// XamIsXbox1TitleId can otherwise misclassify as Xbox 1 even though emulator
+// module names (xbox.xex / xefu*.xex) have already been rejected before this check.
+static bool XboxInputShouldConsultXbox1Classifier(unsigned int title) {
+    return (title >> 16) != 0;
 }
 
 // Track active worker ownership by both loaded module handle and title ID.
@@ -74,8 +138,9 @@ struct XboxInputTitleUiWorkerState {
         return running && moduleAddress != 0 && activeModule == moduleAddress;
     }
 
-    bool TryBeginLaunch(unsigned int moduleAddress, unsigned int title) {
-        if (moduleAddress == 0 || title == 0)
+    bool TryBeginLaunch(unsigned int moduleAddress, unsigned int title,
+        bool allowZeroTitle = false) {
+        if (moduleAddress == 0 || (title == 0 && !allowZeroTitle))
             return false;
         if (running && activeModule == moduleAddress && activeTitle == title)
             return false;

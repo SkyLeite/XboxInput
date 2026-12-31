@@ -9,6 +9,21 @@ int main() {
     assert(!XboxInputTitleUiModuleAllowed(true, true, 0xFFFE07D1u)); // Spoofed title, emulator name
     assert(XboxInputTitleUiModuleAllowed(true, false, 0x4D530910u));
     assert(XboxInputTitleUiModuleAllowed(true, false, 0xFFFE07D1u));
+    assert(XboxInputTitleUiModuleAllowed(true, false, 0, true)); // Allowlisted Aurora.xex with TitleID 0
+    assert(XboxInputTitleUiModuleAllowed(false, false, 0, true)); // Allowlisted Aurora.xex even without execution ID header
+    assert(!XboxInputTitleUiModuleAllowed(true, true, 0, true)); // Emulator never allowed even with zero-title flag
+    assert(XboxInputIsKnownZeroTitleDashboardName(L"Aurora.xex", 10));
+    assert(XboxInputIsKnownZeroTitleDashboardName(L"Aurora.xex\0", 11)); // Trailing NUL in counted UNICODE_STRING
+    assert(XboxInputIsKnownZeroTitleDashboardName(L"Hdd1:\\Aurora\\AURORA.XEX", 23));
+    assert(XboxInputIsKnownZeroTitleDashboardName(L"Aurora0.7b.xex", 14));
+    assert(XboxInputIsKnownZeroTitleDashboardName(L"Freestyle.xex", 13));
+    assert(XboxInputIsKnownZeroTitleDashboardName(L"XeXMenu.xex", 11));
+    assert(!XboxInputIsKnownZeroTitleDashboardName(L"default.xex", 11));
+    assert(!XboxInputIsKnownZeroTitleDashboardName(L"lhelper.xex", 11));
+    assert(!XboxInputIsKnownZeroTitleDashboardName(L"xefu.xex", 8));
+    assert(!XboxInputIsKnownZeroTitleDashboardName(L"xbox.xex", 8));
+    assert(XboxInputTitleUiWorkerAllowed(0, true, false, true)); // Aurora.xex with TitleID 0
+    assert(!XboxInputTitleUiWorkerAllowed(0, false, false, true)); // Missing classifier still fails closed
     assert(XboxInputIsEmulatorModuleName(L"xbox.xex", 8));
     assert(XboxInputIsEmulatorModuleName(L"XeFu7.XEX", 9));
     assert(XboxInputIsEmulatorModuleName(L"xefu1_1.xex", 11));
@@ -50,23 +65,29 @@ int main() {
     assert(XboxInputTitleUiWorkerAllowed(0x4D530910u, true, false)); // Native title
     assert(XboxInputTitleUiWorkerAllowed(0xFFFE07D1u, true, false)); // Dashboard
     assert(XboxInputTitleUiWorkerAllowed(0xF0000001u, true, false)); // Homebrew
+    assert(!XboxInputShouldConsultXbox1Classifier(0x00000166u)); // Aurora
+    assert(!XboxInputShouldConsultXbox1Classifier(0x00000167u)); // Freestyle
+    assert(XboxInputShouldConsultXbox1Classifier(0x4D530004u)); // Halo CE (OG Xbox)
+    assert(XboxInputShouldConsultXbox1Classifier(0x4D530910u)); // Native 360 title
+    assert(XboxInputShouldConsultXbox1Classifier(0xFFFE07D1u)); // Stock Dashboard
     puts("PASS: OG/launcher/transition excluded; native/dashboard allowed; missing classifier fails closed for UI only");
 
     // Verify race-free worker ownership and fast-path deduplication across threads/titles.
     XboxInputTitleUiWorkerState state = { 0, 0, false };
-    assert(!state.IsAlreadyRunningForModule(0x82000000u));
-    assert(state.TryBeginLaunch(0x82000000u, 0x00000166u)); // Aurora launch
-    assert(state.IsAlreadyRunningForModule(0x82000000u));
-    assert(!state.TryBeginLaunch(0x82000000u, 0x00000166u)); // Concurrent thread must not spawn duplicate
-    assert(!state.IsAlreadyRunningForModule(0x83000000u));   // New loaded title module misses fast path
-    assert(state.TryBeginLaunch(0x83000000u, 0x4D530910u));  // Game launch replaces Aurora ownership
-    state.OnWorkerExit(0x82000000u, 0x00000166u);            // Stale Aurora worker exit cannot clear game state
-    assert(state.IsAlreadyRunningForModule(0x83000000u));
-    state.OnWorkerExit(0x83000000u, 0x4D530910u);
-    assert(!state.IsAlreadyRunningForModule(0x83000000u));
-    assert(state.TryBeginLaunch(0x82000000u, 0x00000166u));  // Returning to Aurora cleanly launches worker
-    state.EndLaunchFailure(0x82000000u, 0x00000166u);        // CreateThread failure clears running flag
-    assert(!state.IsAlreadyRunningForModule(0x82000000u));
+    assert(!state.IsAlreadyRunningForModule(0x30000008u));
+    assert(!state.TryBeginLaunch(0x30000008u, 0));           // Unknown zero-title module still rejected by default
+    assert(state.TryBeginLaunch(0x30000008u, 0, true));      // Allowlisted Aurora.xex with TitleID 0 succeeds
+    assert(state.IsAlreadyRunningForModule(0x30000008u));
+    assert(!state.TryBeginLaunch(0x30000008u, 0, true));     // Concurrent thread must not spawn duplicate
+    assert(!state.IsAlreadyRunningForModule(0x30000EC8u));   // New loaded title module misses fast path
+    assert(state.TryBeginLaunch(0x30000EC8u, 0x545407EEu));  // Game launch replaces Aurora ownership
+    state.OnWorkerExit(0x30000008u, 0);                      // Stale Aurora worker exit cannot clear game state
+    assert(state.IsAlreadyRunningForModule(0x30000EC8u));
+    state.OnWorkerExit(0x30000EC8u, 0x545407EEu);
+    assert(!state.IsAlreadyRunningForModule(0x30000EC8u));
+    assert(state.TryBeginLaunch(0x30000008u, 0, true));      // Returning to Aurora cleanly launches worker
+    state.EndLaunchFailure(0x30000008u, 0);                  // CreateThread failure clears running flag
+    assert(!state.IsAlreadyRunningForModule(0x30000008u));
     puts("PASS: title worker state prevents duplicate spawns, ignores stale exits, and fast-paths active modules");
     return 0;
 }

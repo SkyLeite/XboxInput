@@ -1155,8 +1155,14 @@ static DWORD XboxInputLogThread(PVOID) {
 							event->tick, event->value1, event->value2);
 						break;
 					case XBOXINPUT_LOG_CONNECT_NOTIFICATION:
-						fprintf(file, "tick=%lu event=connect_notification user=%u value=%08X\r\n",
-							event->tick, event->value1, event->value2);
+						if (event->value2 == 0x80000000u) {
+							fprintf(file, "tick=%lu event=connect_toast user=%u title=%08X show=%u result=%08X\r\n",
+								event->tick, event->value1, event->value3, event->value4, event->value5);
+						}
+						else {
+							fprintf(file, "tick=%lu event=connect_notification user=%u broadcast=%08X\r\n",
+								event->tick, event->value1, event->value2);
+						}
 						break;
 					case XBOXINPUT_LOG_NOTIFICATION_CANCELLED:
 						fprintf(file, "tick=%lu event=disconnect_notification_cancelled reason=%s remaining=%08X\r\n",
@@ -1169,7 +1175,9 @@ static DWORD XboxInputLogThread(PVOID) {
 							event->value1 == 0 ? "allowed" :
 							(event->value1 == 1 ? "skipped_emulator" :
 							(event->value1 == 2 ? "skipped_unknown_context" :
-							(event->value1 == 3 ? "skipped_title" : "worker_started"))),
+							(event->value1 == 3 ? "skipped_title" :
+							(event->value1 == 4 ? "worker_started" :
+							(event->value1 == 5 ? "create_thread_failed" : "worker_exited"))))),
 							event->value2, event->value3, event->value4, event->value5);
 						break;
 					case XBOXINPUT_LOG_CONFIG_PATH:
@@ -5111,7 +5119,10 @@ DWORD XamInputSetStateHook(DWORD user, DWORD flags, XINPUT_VIBRATION* vibration)
 	return status;
 }
 
+static void XboxInputEnsureTitleUiWorker();
+
 DWORD XamInputGetCapabilitiesExHook(DWORD unk, DWORD user, DWORD flags, XINPUT_CAPABILITIES_EX* capabilities) {
+	XboxInputEnsureTitleUiWorker();
 	const DWORD originalUser = user;
 	const bool explicitUser = (user & 0xFF) < 4;
 	if (explicitUser && capabilities) {
@@ -5211,6 +5222,7 @@ DWORD XamInputGetCapabilitiesExHook(DWORD unk, DWORD user, DWORD flags, XINPUT_C
 // hiddriver360 agree on 402 and 685.
 //
 DWORD XamInputGetCapabilitiesHook(DWORD user, DWORD flags, XINPUT_CAPABILITIES* caps) {
+	XboxInputEnsureTitleUiWorker();
 	const DWORD originalUser = user;
 	const bool explicitUser = (user & 0xFF) < 4;
 	if (explicitUser && caps) {
@@ -5382,10 +5394,12 @@ static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 				const char* controllerName = g_xboxInputConnectedNames[user];
 				if (XboxInputFormatConnectedMessage(controllerName, user,
 					message, ARRAYSIZE(message))) {
-					XNotifyQueueUI(XNOTIFYUI_TYPE_CONSOLEMESSAGE, user,
+					BOOL curShow = FALSE, curMovie = FALSE, curSound = FALSE, curIptv = FALSE;
+					XNotifyUIGetOptions(&curShow, &curMovie, &curSound, &curIptv);
+					LONG notifyRes = XNotifyQueueUI(XNOTIFYUI_TYPE_CONSOLEMESSAGE, XUSER_INDEX_ANY,
 						XNOTIFYUI_PRIORITY_DEFAULT, message, 0);
-					XboxInputQueueLogEvent(XBOXINPUT_LOG_CONNECT_NOTIFICATION,
-						user, 0x80000000u);
+					XboxInputQueueLogEventEx(XBOXINPUT_LOG_CONNECT_NOTIFICATION,
+						user, 0x80000000u, workerTitle, curShow ? 1u : 0u, (DWORD)notifyRes);
 					lastConnectToastTick = now;
 					hasConnectToastTick = true;
 				}
@@ -5413,6 +5427,9 @@ static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 	XboxInputAcquireUiWorkerLock();
 	g_xboxInputUiWorkerState.OnWorkerExit(workerModule, workerTitle);
 	XboxInputReleaseUiWorkerLock();
+	XboxInputQueueLogEventEx(XBOXINPUT_LOG_TITLE_UI_GATE, 6,
+		workerTitle, XamGetCurrentTitleIdPtr ? ((xam_get_current_title_id_t)XamGetCurrentTitleIdPtr)() : 0,
+		workerModule, 0);
 	return 0;
 }
 
@@ -5438,6 +5455,8 @@ static void XboxInputEnsureTitleUiWorker() {
 	if (!XamGetCurrentTitleIdPtr || KeGetCurrentProcessType() != PROC_USER)
 		return;
 	// Only a recognised non-emulator name reaches process/header/title helpers.
+	const bool allowZeroTitleDashboard = XboxInputIsKnownZeroTitleDashboardName(
+		module->BaseDllName.Buffer, module->BaseDllName.Length / sizeof(WCHAR));
 	DWORD executableTitle = 0;
 	bool metadataAvailable = false, emulatorName = false;
 	if (module->XexHeaderBase && g_xboxInputHeaderField &&
@@ -5449,26 +5468,30 @@ static void XboxInputEnsureTitleUiWorker() {
 			metadataAvailable = true;
 		}
 	}
-	if (!XboxInputTitleUiModuleAllowed(metadataAvailable, emulatorName, executableTitle)) {
+	if (!XboxInputTitleUiModuleAllowed(metadataAvailable, emulatorName, executableTitle,
+		allowZeroTitleDashboard)) {
 		XboxInputLogUiGate(emulatorName || executableTitle == 0xFFFE07D2u ? 1 : 2,
 			executableTitle, 0, moduleAddress, namePrefix);
 		return;
 	}
 	typedef DWORD(*xam_get_current_title_id_t)(void);
 	DWORD title = ((xam_get_current_title_id_t)XamGetCurrentTitleIdPtr)();
-	typedef BOOL(*xam_is_xbox1_title_id_t)(DWORD);
+	typedef BYTE(*xam_is_xbox1_title_id_t)(DWORD);
 	const bool classifierAvailable = g_xboxInputIsXbox1TitleId != nullptr;
 	const bool xbox1Title = classifierAvailable &&
-		((xam_is_xbox1_title_id_t)g_xboxInputIsXbox1TitleId)(title) != FALSE;
+		XboxInputShouldConsultXbox1Classifier(title) &&
+		((xam_is_xbox1_title_id_t)g_xboxInputIsXbox1TitleId)(title) != 0;
 	// XeFu cannot safely run our title-owned notification/config worker.
 	// Leave input and rumble active; gate before worker state or CreateThread.
-	if (!XboxInputTitleUiWorkerAllowed(title, classifierAvailable, xbox1Title)) {
+	if (!XboxInputTitleUiWorkerAllowed(title, classifierAvailable, xbox1Title,
+		allowZeroTitleDashboard)) {
 		XboxInputLogUiGate(3, executableTitle, title, moduleAddress, namePrefix);
 		return;
 	}
 	XboxInputLogUiGate(0, executableTitle, title, moduleAddress, namePrefix);
 	XboxInputAcquireUiWorkerLock();
-	const bool shouldLaunch = g_xboxInputUiWorkerState.TryBeginLaunch(moduleAddress, title);
+	const bool shouldLaunch = g_xboxInputUiWorkerState.TryBeginLaunch(
+		moduleAddress, title, allowZeroTitleDashboard);
 	XboxInputReleaseUiWorkerLock();
 	if (!shouldLaunch)
 		return;
@@ -5482,6 +5505,8 @@ static void XboxInputEnsureTitleUiWorker() {
 		CloseHandle(thread);
 	}
 	else {
+		XboxInputQueueLogEventEx(XBOXINPUT_LOG_TITLE_UI_GATE, 5,
+			executableTitle, title, moduleAddress, namePrefix);
 		XboxInputAcquireUiWorkerLock();
 		g_xboxInputUiWorkerState.EndLaunchFailure(moduleAddress, title);
 		XboxInputReleaseUiWorkerLock();
@@ -5498,6 +5523,10 @@ HRESULT XamInputGetStateHook(DWORD user, DWORD deviceContext, XINPUT_STATE* stat
 }
 
 NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXINPUT_GAMEPAD pInputData, PBOOL unk) {
+	// XUI dashboards such as Aurora's main menu poll XInputGetKeystroke (which
+	// calls XInputdReadState in user context) rather than XamInputGetState.
+	// Fast-path ensures the title UI worker starts on Aurora's main menu too.
+	XboxInputEnsureTitleUiWorker();
 	GipControllerRef controller;
 	if (GipControllerFromContext(dwDeviceContext, &controller))
 		return GipControllerReadState(&controller, pdwPacketNumber, pInputData, unk);
