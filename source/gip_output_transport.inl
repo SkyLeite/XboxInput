@@ -12,6 +12,9 @@ static void GipOutputTraceLog(GipSessionSlot* session, DWORD phase, DWORD comman
 }
 static void GipStopOutput(GipSessionSlot* session) {
  BYTE irql = KfAcquireSpinLock(&session->outputLock);
+#ifdef XBOXINPUT_SESSION_MAINTENANCE_HOOK
+ GipCancelConnectPulseLocked(session);
+#endif
  session->output.Stop();
  session->outOpen = false;
  KfReleaseSpinLock(&session->outputLock, irql);
@@ -110,6 +113,9 @@ static int GipSessionSendRumble(GipSessionSlot* session, BYTE left, BYTE right) 
  const DWORD activeMotors = session->output.active.motors;
  const DWORD age = now - session->outputActiveTick;
  if (accepted) {
+#ifdef XBOXINPUT_SESSION_MAINTENANCE_HOOK
+  GipCancelConnectPulseLocked(session);
+#endif
   session->output.RequestRumble(left, right);
   // Keep Test25 request telemetry even when actual motor strengths are restored.
   ++session->runtimeRumbleRequests;

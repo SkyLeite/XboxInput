@@ -32,10 +32,12 @@ static bool g_xboxInputUsingPrivateMount = false;
 struct XboxInputConfig {
 	bool guideButton;
 	int guideCooldownMs;
+	bool connectNotification;
+	bool connectRumble;
 	bool loadedFromFile;
 };
 
-static XboxInputConfig g_xboxInputConfig = { true, 1000, false };
+static XboxInputConfig g_xboxInputConfig = { true, 1000, true, true, false };
 
 static void XboxInputConfigTrim(char* text) {
 	if (!text) return;
@@ -92,6 +94,9 @@ static bool XboxInputWriteDefaultConfig(const char* path) {
 		"[Guide]\r\n"
 		"GuideButton = 1\r\n"
 		"GuideCooldownMs = 1000\r\n\r\n"
+		"[Feedback]\r\n"
+		"ConnectNotification = 1\r\n"
+		"ConnectRumble = 1\r\n\r\n"
 		"[GamepadMapping]\r\n"
 		"A = A\r\nB = B\r\nX = X\r\nY = Y\r\n"
 		"DpadUp = DpadUp\r\nDpadDown = DpadDown\r\n"
@@ -265,6 +270,12 @@ static bool XboxInputParseConfig(const char* path,
 			else if (_stricmp(key, "GuideCooldownMs") == 0)
 				g_xboxInputConfig.guideCooldownMs = XboxInputConfigClamp(
 					(int)XboxInputConfigNumber(value), 100, 10000);
+		}
+		else if (includeGuide && _stricmp(section, "Feedback") == 0) {
+			if (_stricmp(key, "ConnectNotification") == 0)
+				g_xboxInputConfig.connectNotification = XboxInputConfigBool(value);
+			else if (_stricmp(key, "ConnectRumble") == 0)
+				g_xboxInputConfig.connectRumble = XboxInputConfigBool(value);
 		}
 	}
 	fclose(file);

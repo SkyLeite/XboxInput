@@ -9,6 +9,7 @@
 //     (Guide virtual key 0x07, status 0x03) internal packets.
 //   - Mid-session ANNOUNCE re-initialization policy when a wired controller
 //     resets its GIP state machine without a USB bus detach.
+//   - Connect feedback formatting and gentle haptic confirmation pulse state.
 
 enum XboxInputGipAckConstants {
 	XBOXINPUT_GIP_OPT_ACK         = 0x10,
@@ -77,5 +78,110 @@ static inline bool XboxInputShouldSendIdentifyOnAnnounce(bool identifySent,
 	}
 	return false;
 }
+
+// Format a compact wide-character toast message for controller connection.
+// Avoids CRT swprintf/locale dependencies and guarantees null termination.
+template <typename WCharT>
+static inline bool XboxInputFormatConnectedMessage(const char* controllerName,
+	uint8_t playerIndex, WCharT* out, unsigned int capacity) {
+	if (!out || capacity < 24 || playerIndex >= 4)
+		return false;
+
+	const char* fallbackPrefix = "Controller ";
+	const char* fallbackSuffix = " connected";
+	const char* suffixPrefix = " connected (P";
+	const char* suffixEnd = ")";
+	const char playerDigit = (char)('1' + playerIndex);
+
+	unsigned int pos = 0;
+	unsigned int nameLen = 0;
+	if (controllerName && controllerName[0]) {
+		while (controllerName[nameLen] && nameLen < 64)
+			++nameLen;
+	}
+
+	// Keep the toast concise and readable inside the Xbox 360 notification pill.
+	const unsigned int suffixLen = 15; // " connected (P1)"
+	if (nameLen > 0 && nameLen <= 32 && nameLen + suffixLen + 1 <= capacity) {
+		for (unsigned int i = 0; i < nameLen; ++i)
+			out[pos++] = (WCharT)(unsigned char)controllerName[i];
+		for (unsigned int i = 0; suffixPrefix[i]; ++i)
+			out[pos++] = (WCharT)(unsigned char)suffixPrefix[i];
+		out[pos++] = (WCharT)(unsigned char)playerDigit;
+		for (unsigned int i = 0; suffixEnd[i]; ++i)
+			out[pos++] = (WCharT)(unsigned char)suffixEnd[i];
+		out[pos] = 0;
+		return true;
+	}
+
+	for (unsigned int i = 0; fallbackPrefix[i] && pos + 1 < capacity; ++i)
+		out[pos++] = (WCharT)(unsigned char)fallbackPrefix[i];
+	if (pos + 1 < capacity)
+		out[pos++] = (WCharT)(unsigned char)playerDigit;
+	for (unsigned int i = 0; fallbackSuffix[i] && pos + 1 < capacity; ++i)
+		out[pos++] = (WCharT)(unsigned char)fallbackSuffix[i];
+	out[pos] = 0;
+	return true;
+}
+
+// Gentle haptic confirmation pulse on controller connect.
+// Managed inside GipOutputWorker so it uses the serialized output queue and
+// yields immediately if a title sends its own XamInputSetState rumble request.
+struct XboxInputConnectPulse {
+	enum {
+		DURATION_MS = 180,
+		DEFAULT_RIGHT_MOTOR = 35,
+	};
+
+	uint8_t state; // 0 = idle, 1 = pending start, 2 = vibrating
+	uint8_t rightMotor;
+	uint32_t startedTick;
+
+	void Reset() {
+		state = 0;
+		rightMotor = 0;
+		startedTick = 0;
+	}
+
+	void Trigger(uint8_t rumblePercent) {
+		if (rumblePercent == 0) {
+			Reset();
+			return;
+		}
+		if (rumblePercent > 100)
+			rumblePercent = 100;
+		uint32_t scaled = ((uint32_t)DEFAULT_RIGHT_MOTOR * rumblePercent + 50u) / 100u;
+		if (scaled == 0)
+			scaled = 1;
+		if (scaled > 100)
+			scaled = 100;
+		rightMotor = (uint8_t)scaled;
+		state = 1;
+		startedTick = 0;
+	}
+
+	void Cancel() {
+		state = 0;
+		rightMotor = 0;
+	}
+
+	bool Poll(uint32_t now, uint8_t* outLeft, uint8_t* outRight) {
+		if (state == 1) {
+			state = 2;
+			startedTick = now;
+			if (outLeft) *outLeft = 0;
+			if (outRight) *outRight = rightMotor;
+			return true;
+		}
+		if (state == 2 && (uint32_t)(now - startedTick) >= DURATION_MS) {
+			state = 0;
+			rightMotor = 0;
+			if (outLeft) *outLeft = 0;
+			if (outRight) *outRight = 0;
+			return true;
+		}
+		return false;
+	}
+};
 
 #endif

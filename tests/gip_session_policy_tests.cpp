@@ -4,6 +4,7 @@
 #endif
 #include <assert.h>
 #include <stdio.h>
+#include <wchar.h>
 
 static void TestChunkedAndNonChunkedAck() {
 	uint32_t chunkTotal = 0;
@@ -48,9 +49,53 @@ static void TestMidSessionReannouncePolicy() {
 	assert(reinit);
 }
 
+static void TestConnectedMessageFormatting() {
+	wchar_t buf[64];
+	assert(XboxInputFormatConnectedMessage("Xbox Series X|S", 0, buf, 64));
+	assert(wcscmp(buf, L"Xbox Series X|S connected (P1)") == 0);
+	assert(XboxInputFormatConnectedMessage("Xbox One S", 3, buf, 64));
+	assert(wcscmp(buf, L"Xbox One S connected (P4)") == 0);
+	// Long name or null falls back cleanly to "Controller N connected".
+	assert(XboxInputFormatConnectedMessage(0, 1, buf, 64));
+	assert(wcscmp(buf, L"Controller 2 connected") == 0);
+	assert(XboxInputFormatConnectedMessage("PowerA Xbox One Wired (1414134-01)", 0, buf, 64));
+	assert(wcscmp(buf, L"Controller 1 connected") == 0);
+	// Out-of-range player index rejected.
+	assert(!XboxInputFormatConnectedMessage("Xbox Series X|S", 4, buf, 64));
+}
+
+static void TestConnectRumblePulse() {
+	XboxInputConnectPulse pulse;
+	pulse.Reset();
+	uint8_t left = 99, right = 99;
+	assert(!pulse.Poll(0, &left, &right));
+
+	// Zero rumblePercent produces no pulse.
+	pulse.Trigger(0);
+	assert(!pulse.Poll(100, &left, &right));
+
+	// Normal pulse at 100% -> right motor 35 for 180ms, then stop (0, 0).
+	pulse.Trigger(100);
+	assert(pulse.Poll(1000, &left, &right));
+	assert(left == 0 && right == 35);
+	assert(!pulse.Poll(1179, &left, &right));
+	assert(pulse.Poll(1180, &left, &right));
+	assert(left == 0 && right == 0);
+	assert(!pulse.Poll(2000, &left, &right));
+
+	// Title rumble overrides/cancels pulse immediately so stop doesn't stomp game rumble.
+	pulse.Trigger(50);
+	assert(pulse.Poll(3000, &left, &right));
+	assert(left == 0 && right == 18);
+	pulse.Cancel();
+	assert(!pulse.Poll(3500, &left, &right));
+}
+
 int main() {
 	TestChunkedAndNonChunkedAck();
 	TestMidSessionReannouncePolicy();
-	puts("PASS: GIP chunked/guide ACKs and mid-session ANNOUNCE reinit");
+	TestConnectedMessageFormatting();
+	TestConnectRumblePulse();
+	puts("PASS: GIP chunked/guide ACKs, mid-session ANNOUNCE reinit, connect toast formatting, and connect rumble pulse");
 	return 0;
 }

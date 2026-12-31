@@ -158,6 +158,7 @@ enum XboxInputLogEventType {
 	XBOXINPUT_LOG_OUTPUT = 13,
 	XBOXINPUT_LOG_OUTPUT_TRACE = 14,
 	XBOXINPUT_LOG_TITLE_UI_GATE = 15,
+	XBOXINPUT_LOG_CONNECT_NOTIFICATION = 16,
 };
 
 static void GipLogOutputDiagnostics(DWORD now);
@@ -288,6 +289,9 @@ static void XboxInputWriteOutputTrace(FILE* file, const XboxInputLogEvent* event
 }
 static volatile LONG g_xboxInputLogEventSerial = 0;
 static XboxInputLogEvent g_xboxInputLogEvents[XBOXINPUT_LOG_EVENT_COUNT];
+static volatile LONG g_xboxInputConnectedUserMask = 0;
+static volatile LONG g_xboxInputConnectedUiMask = 0;
+static const char* volatile g_xboxInputConnectedNames[4] = { 0, 0, 0, 0 };
 static volatile LONG g_xboxInputRemovedUserMask = 0;
 static volatile LONG g_xboxInputRemovedUiMask = 0;
 static volatile LONG g_xboxInputDisconnectedUiMask = 0;
@@ -329,6 +333,7 @@ static void XboxInputQueueRemovedControllerNotification(BYTE userIndex) {
 	if (userIndex >= 4)
 		return;
 	const LONG bit = (LONG)(1u << userIndex);
+	XboxInputClearMaskBit(&g_xboxInputConnectedUiMask, bit);
 	XboxInputSetMaskBit(&g_xboxInputRemovedUserMask, bit);
 	XboxInputSetMaskBit(&g_xboxInputRemovedUiMask, bit);
 	XboxInputSetMaskBit(&g_xboxInputDisconnectedUiMask, bit);
@@ -343,12 +348,30 @@ static void XboxInputCancelRemovedControllerNotification(BYTE userIndex) {
 	XboxInputClearMaskBit(&g_xboxInputDisconnectedUiMask, bit);
 }
 
+static void XboxInputQueueConnectedControllerNotification(BYTE userIndex,
+	const char* controllerName) {
+	if (userIndex >= 4)
+		return;
+	const LONG bit = (LONG)(1u << userIndex);
+	XboxInputCancelRemovedControllerNotification(userIndex);
+	g_xboxInputConnectedNames[userIndex] = controllerName;
+	__sync();
+	XboxInputSetMaskBit(&g_xboxInputConnectedUserMask, bit);
+	if (g_xboxInputConfig.connectNotification)
+		XboxInputSetMaskBit(&g_xboxInputConnectedUiMask, bit);
+}
+
 static void XboxInputProcessControllerNotifications() {
+	LONG connected = InterlockedExchange(&g_xboxInputConnectedUserMask, 0);
 	LONG removed = InterlockedExchange(&g_xboxInputRemovedUserMask, 0);
-	DWORD broadcastResult = removed
+	DWORD broadcastResult = (connected || removed)
 		? XNotifyBroadcast(XN_SYS_INPUTDEVICESCHANGED, 0)
 		: 0;
 	for (BYTE user = 0; user < 4; ++user) {
+		if (connected & (1u << user)) {
+			XboxInputQueueLogEvent(XBOXINPUT_LOG_CONNECT_NOTIFICATION, user,
+				broadcastResult);
+		}
 		if (removed & (1u << user)) {
 			XboxInputQueueLogEvent(XBOXINPUT_LOG_NOTIFICATION, user,
 				broadcastResult);
@@ -1097,6 +1120,10 @@ static DWORD XboxInputLogThread(PVOID) {
 						break;
 					case XBOXINPUT_LOG_NOTIFICATION:
 						fprintf(file, "tick=%lu event=disconnect_notification user=%u broadcast=%08X\r\n",
+							event->tick, event->value1, event->value2);
+						break;
+					case XBOXINPUT_LOG_CONNECT_NOTIFICATION:
+						fprintf(file, "tick=%lu event=connect_notification user=%u value=%08X\r\n",
 							event->tick, event->value1, event->value2);
 						break;
 					case XBOXINPUT_LOG_NOTIFICATION_CANCELLED:
@@ -2688,6 +2715,7 @@ struct GipSessionSlot {
 	XboxInputReadResilience readResilience;
 	volatile LONG           readPendingPermanentRetire;
 	volatile LONG           xamRegistered;
+	XboxInputConnectPulse   connectPulse;
 	uint32_t                chunkTotal;
 	uint16_t                vendorId;
 	uint16_t                productId;
@@ -2769,6 +2797,7 @@ static GipSessionSlot* GipReservePrimarySession(
 	memset(session, 0, sizeof(*session));
 	session->output.Initialize();
 	session->readResilience.Reset(GetTickCount());
+	session->connectPulse.Reset();
 	__sync();
 	session->reserved = true;
 	session->primary = true;
@@ -2870,6 +2899,10 @@ static bool IsSupportedGipGamepad(uint16_t vid, uint16_t pid) {
 	return XboxInputFindProfileById(vid, pid, 0) != 0;
 }
 
+static void GipCancelConnectPulseLocked(GipSessionSlot* session) {
+	if (session)
+		session->connectPulse.Cancel();
+}
 static void GipServiceSessionMaintenance(GipSessionSlot* session, DWORD now);
 #define XBOXINPUT_SESSION_MAINTENANCE_HOOK 1
 #include "gip_output_transport.inl"
@@ -2877,6 +2910,24 @@ static void GipServiceSessionMaintenance(GipSessionSlot* session, DWORD now);
 static int32_t GipStartPrimaryRead(HidControllerExtension* ext, uint16_t packetSize);
 static int32_t GipSessionStartRead(GipSessionSlot* session);
 static void GipRetireDeadSessionPassive(GipSessionSlot* session);
+
+static void GipTriggerConnectPulse(GipSessionSlot* session) {
+	if (!session || !g_xboxInputConfig.connectRumble)
+		return;
+	const XboxInputControllerProfile* profile = session->runtime.profile;
+	if (!profile || !(profile->capabilities & XBOXINPUT_CAP_RUMBLE))
+		return;
+	const uint8_t rumblePercent = XboxInputGetActiveMapping()->rumblePercent;
+	if (rumblePercent == 0)
+		return;
+	BYTE irql = KfAcquireSpinLock(&session->outputLock);
+	if (session->outOpen && session->ext.deviceHandle &&
+		!session->output.stopped && !session->runtime.stopping &&
+		XboxInputRuntimeIsReady(&session->runtime)) {
+		session->connectPulse.Trigger(rumblePercent);
+	}
+	KfReleaseSpinLock(&session->outputLock, irql);
+}
 
 static void GipSubmitReadOnUsbDpc(PVOID, PVOID context, PVOID, PVOID) {
 	GipSessionSlot* session = (GipSessionSlot*)context;
@@ -2914,7 +2965,22 @@ static void GipServiceSessionMaintenance(GipSessionSlot* session, DWORD now) {
 	if (!session || !session->reserved)
 		return;
 
-	// If the interrupt-IN read loop paused to avoid raised-IRQL starvation
+	// 1. Service gentle connect confirmation rumble pulse through the existing
+	// serialized output queue. Real title rumble cancels this immediately.
+	BYTE irql = KfAcquireSpinLock(&session->outputLock);
+	if (session->outOpen && session->ext.deviceHandle &&
+		!session->output.stopped && !session->runtime.stopping &&
+		XboxInputRuntimeIsReady(&session->runtime)) {
+		uint8_t left = 0, right = 0;
+		if (session->connectPulse.Poll(now, &left, &right))
+			session->output.RequestRumble(left, right);
+	}
+	else {
+		session->connectPulse.Cancel();
+	}
+	KfReleaseSpinLock(&session->outputLock, irql);
+
+	// 2. If the interrupt-IN read loop paused to avoid raised-IRQL starvation
 	// during a transient USB glitch, re-arm a single read via Processor-2 DPC
 	// once the backoff expires (as long as the device has not been removed).
 	bool doRecovery = false;
@@ -2933,7 +2999,7 @@ static void GipServiceSessionMaintenance(GipSessionSlot* session, DWORD now) {
 		GipQueueReadViaUsbDpc(session);
 	}
 
-	// If all passive recovery attempts failed without a single productive
+	// 3. If all passive recovery attempts failed without a single productive
 	// packet (and UsbdRemoveDeviceComplete never arrived), unregister the dead
 	// virtual controller cleanly so the user is not stuck with frozen buttons.
 	if (InterlockedCompareExchange(&session->readPendingPermanentRetire, 0, 1) == 1) {
@@ -3091,9 +3157,16 @@ static void GipRegisterWithXam() {
 	g_gipRuntime.playerIndex = userIndex;
 	g_gipRuntime.deviceContext = context;
 	XboxInputRuntimeSetReady(&g_gipRuntime, userIndex != 0xFF);
-	if (userIndex < 4)
+	if (userIndex < 4) {
 		InterlockedExchange(&g_gipPrimarySession->xamRegistered, 1);
-	XboxInputCancelRemovedControllerNotification(userIndex);
+		const XboxInputControllerProfile* profile = g_gipRuntime.profile;
+		XboxInputQueueConnectedControllerNotification(userIndex,
+			profile ? profile->name : 0);
+		GipTriggerConnectPulse(g_gipPrimarySession);
+	}
+	else {
+		XboxInputCancelRemovedControllerNotification(userIndex);
+	}
 	XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP, XBOXINPUT_USB_XAM_REGISTER,
 		((DWORD)userIndex << 24) | (context & 0x00FFFFFF));
 	XboxInputQueueLogEvent(XBOXINPUT_LOG_CONTROLLER_READY, userIndex, context);
@@ -3161,9 +3234,15 @@ static void GipSessionRegisterWithXam(GipSessionSlot* session) {
 		XboxInputRuntimeSetReady(&session->runtime, user != 0xFF);
 		if (XboxInputRuntimeIsReady(&session->runtime) && user < 4) {
 			InterlockedExchange(&session->xamRegistered, 1);
+			const XboxInputControllerProfile* profile = session->runtime.profile;
+			XboxInputQueueConnectedControllerNotification(user,
+				profile ? profile->name : 0);
+			GipTriggerConnectPulse(session);
 			XboxInputQueueLogEvent(XBOXINPUT_LOG_CONTROLLER_READY, user, context);
 		}
-		XboxInputCancelRemovedControllerNotification(user);
+		else {
+			XboxInputCancelRemovedControllerNotification(user);
+		}
 		return;
 	}
 }
@@ -4167,6 +4246,7 @@ static int GipClaimAdditionalSession(deviceHandle* h, BYTE interfaceNumber,
 	memset(session, 0, sizeof(*session));
 	session->output.Initialize();
 	session->readResilience.Reset(GetTickCount());
+	session->connectPulse.Reset();
 	__sync();
 	session->reserved = true;
 	XboxInputInitializeRuntime(&session->runtime, profile);
@@ -5178,7 +5258,11 @@ static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 	bool notificationActive = false;
 	bool cancellationIssued = false;
 	DWORD notificationStarted = 0;
+	DWORD cancelIssuedTick = 0;
+	DWORD lastConnectToastTick = 0;
+	bool hasConnectToastTick = false;
 	LONG pendingRemoved = 0;
+	LONG pendingConnected = 0;
 	BOOL savedShow = TRUE, savedMovie = TRUE, savedSound = TRUE, savedIptv = TRUE;
 	for (;;) {
 		PLDR_DATA_TABLE_ENTRY currentModule = nullptr;
@@ -5188,9 +5272,13 @@ static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 			((xam_get_current_title_id_t)XamGetCurrentTitleIdPtr)() != workerTitle)
 			break;
 
-		// Test31 retains Test30's disabled config-file polling.
+		const DWORD now = GetTickCount();
 
 		pendingRemoved |= InterlockedExchange(&g_xboxInputRemovedUiMask, 0);
+		pendingConnected |= InterlockedExchange(&g_xboxInputConnectedUiMask, 0);
+		// Drop stale connect notifications for any slot that already disconnected.
+		pendingConnected &= ~g_xboxInputDisconnectedUiMask;
+
 		if (pendingRemoved && !notificationActive && g_xboxInputDisconnectedUiMask != 0) {
 			XNotifyUIGetOptions(&savedShow, &savedMovie, &savedSound, &savedIptv);
 			// A reconnect warning must remain visible even when ordinary toast
@@ -5200,7 +5288,7 @@ static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 			// still enforces the former seven-second maximum below.
 			XNotifyQueueUI(XNOTIFYUI_TYPE_CONSOLEMESSAGE, XUSER_INDEX_ANY,
 				XNOTIFYUI_PRIORITY_PERSISTENT, L"Please reconnect controller", 0);
-			notificationStarted = GetTickCount();
+			notificationStarted = now;
 			notificationActive = true;
 			cancellationIssued = false;
 			pendingRemoved = 0;
@@ -5208,7 +5296,7 @@ static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 
 		if (notificationActive) {
 			const LONG disconnected = g_xboxInputDisconnectedUiMask;
-			const DWORD elapsed = (DWORD)(GetTickCount() - notificationStarted);
+			const DWORD elapsed = (DWORD)(now - notificationStarted);
 			const bool timedOut = elapsed >= 7000;
 			if (!cancellationIssued && (disconnected == 0 || timedOut)) {
 				// The cancel request must use the same UI area/priority value as the
@@ -5218,6 +5306,7 @@ static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 				XboxInputQueueLogEvent(XBOXINPUT_LOG_NOTIFICATION_CANCELLED,
 					timedOut ? 1 : 0, disconnected);
 				cancellationIssued = true;
+				cancelIssuedTick = now;
 			}
 			// Even after requesting cancellation, do not restore pfShow until the
 			// original toast plus its exit animation must have expired. If 17559
@@ -5231,6 +5320,37 @@ static DWORD XboxInputTitleUiWorker(PVOID parameter) {
 					pendingRemoved = 0;
 			}
 		}
+
+		// Show standard non-persistent connect feedback toasts without altering
+		// XNotifyUISetOptions. Wait briefly after a persistent cancel or previous
+		// connect toast so consecutive notifications display cleanly.
+		const bool cancelSettled = !notificationActive ||
+			(cancellationIssued && (DWORD)(now - cancelIssuedTick) >= 300);
+		const bool connectPaced = !hasConnectToastTick ||
+			(DWORD)(now - lastConnectToastTick) >= 300;
+		if (pendingConnected && cancelSettled && connectPaced) {
+			for (BYTE user = 0; user < 4; ++user) {
+				const LONG bit = (LONG)(1u << user);
+				if (!(pendingConnected & bit))
+					continue;
+				pendingConnected &= ~bit;
+				if ((g_xboxInputDisconnectedUiMask & bit) != 0)
+					continue;
+				WCHAR message[64];
+				const char* controllerName = g_xboxInputConnectedNames[user];
+				if (XboxInputFormatConnectedMessage(controllerName, user,
+					message, ARRAYSIZE(message))) {
+					XNotifyQueueUI(XNOTIFYUI_TYPE_CONSOLEMESSAGE, user,
+						XNOTIFYUI_PRIORITY_DEFAULT, message, 0);
+					XboxInputQueueLogEvent(XBOXINPUT_LOG_CONNECT_NOTIFICATION,
+						user, 0x80000000u);
+					lastConnectToastTick = now;
+					hasConnectToastTick = true;
+				}
+				break;
+			}
+		}
+
 		Sleep(50);
 	}
 	if (notificationActive && XboxInputReadTitleUiModuleName(nullptr, nullptr)) {
@@ -5719,11 +5839,12 @@ static DWORD XboxInputInitializeThread(PVOID) {
 		// parsed globals, so no hot path or raised-IRQL context ever touches the disk.
 		XboxInputSetDefaultMapping(&g_xboxInputGamepadMapping);
 		bool cfgFound = cfgPathReady && XboxInputLoadConfig(XBOXINPUT_CFG_PATH);
-		XBOXINPUT_LOG("XBOXINPUT: config %s %s - guide=%d cooldown=%dms\r\n",
+		XBOXINPUT_LOG("XBOXINPUT: config %s %s - guide=%d cooldown=%dms connectNotify=%d connectRumble=%d\r\n",
 			cfgFound ? (cfgExisted ? "loaded from" : "generated at") :
 				"defaults; no writable path for",
 			XBOXINPUT_CFG_PATH,
-			g_xboxInputConfig.guideButton, g_xboxInputConfig.guideCooldownMs);
+			g_xboxInputConfig.guideButton, g_xboxInputConfig.guideCooldownMs,
+			g_xboxInputConfig.connectNotification, g_xboxInputConfig.connectRumble);
 		XBOXINPUT_LOG("XBOXINPUT: mapping swapSticks=%d swapTriggers=%d invert=%d/%d/%d/%d "
 			"stickDz=%u/%u triggerDz=%u/%u rumble=%u%%\r\n",
 			g_xboxInputGamepadMapping.swapSticks,
