@@ -14,6 +14,8 @@ if ((Split-Path -Leaf $CompilerPath) -eq 'zig.exe') {
 }
 $targets = @(
     @{ Name='title_worker_policy'; Sources=@((Join-Path $testRoot 'title_worker_policy_tests.cpp')) },
+    @{ Name='read_resilience'; Sources=@((Join-Path $testRoot 'gip_read_resilience_tests.cpp')) },
+    @{ Name='session_policy'; Sources=@((Join-Path $testRoot 'gip_session_policy_tests.cpp')) },
     @{ Name='output_transport_enabled'; Arguments=@('-m32', '-DXBOXINPUT_USB_DPC_SUBMIT=0', '-DXBOXINPUT_SUPPRESS_RUNTIME_RUMBLE=0', '-DXBOXINPUT_FORCE_ZERO_WIRE_RUMBLE=0', '-DXBOXINPUT_DETAILED_OUTPUT_TRACE=1'); Sources=@((Join-Path $testRoot 'gip_output_transport_tests.cpp')) },
     @{ Name='output_transport_suppressed'; Arguments=@('-m32', '-DXBOXINPUT_USB_DPC_SUBMIT=0', '-DXBOXINPUT_SUPPRESS_RUNTIME_RUMBLE=1', '-DXBOXINPUT_FORCE_ZERO_WIRE_RUMBLE=0', '-DXBOXINPUT_DETAILED_OUTPUT_TRACE=1'); Sources=@((Join-Path $testRoot 'gip_output_transport_tests.cpp')) },
     @{ Name='output_transport_zero_wire'; Arguments=@('-m32', '-DXBOXINPUT_USB_DPC_SUBMIT=0', '-DXBOXINPUT_FORCE_ZERO_WIRE_RUMBLE=1', '-DXBOXINPUT_DETAILED_OUTPUT_TRACE=1'); Sources=@((Join-Path $testRoot 'gip_output_transport_tests.cpp')) },

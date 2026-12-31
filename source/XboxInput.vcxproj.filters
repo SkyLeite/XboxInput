@@ -21,6 +21,14 @@
     <ClInclude Include="gip_gamepad_parser.h" />
     <ClInclude Include="gamepad_mapping.h" />
     <ClInclude Include="gip_protocol.h" />
+    <ClInclude Include="gip_output_queue.h" />
+    <ClInclude Include="gip_output_trace.h" />
+    <ClInclude Include="gip_output_policy.h" />
+    <ClInclude Include="gip_input_readiness.h" />
+    <ClInclude Include="gip_read_resilience.h" />
+    <ClInclude Include="gip_session_policy.h" />
+    <ClInclude Include="gip_output_transport.inl" />
+    <ClInclude Include="title_worker_policy.h" />
     <ClInclude Include="xboxinput_config.h" />
   </ItemGroup>
 </Project>

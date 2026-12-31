@@ -18,6 +18,8 @@
 #include "gip_output_trace.h"
 #include "gip_output_policy.h"
 #include "gip_input_readiness.h"
+#include "gip_read_resilience.h"
+#include "gip_session_policy.h"
 #include "xboxinput_config.h"
 #include "title_worker_policy.h"
 
@@ -219,6 +221,10 @@ enum XboxInputUsbStep {
 	XBOXINPUT_USB_POST_IDENTIFY_STARTUP_COMPLETE,
 	XBOXINPUT_USB_RUNTIME_RUMBLE_QUEUED,
 	XBOXINPUT_USB_RUNTIME_RUMBLE_COMPLETE,
+	XBOXINPUT_USB_READ_RECOVERY_SCHEDULED,
+	XBOXINPUT_USB_READ_RECOVERY_SUBMITTED,
+	XBOXINPUT_USB_REANNOUNCE_REINIT,
+	XBOXINPUT_USB_GUIDE_ACK_SENT,
 	XBOXINPUT_USB_POWERA_STAGE = 100,
 };
 struct XboxInputLogEvent {
@@ -453,6 +459,10 @@ static const char* XboxInputUsbStepName(DWORD step) {
 	case XBOXINPUT_USB_POST_IDENTIFY_STARTUP_COMPLETE: return "post_identify_startup_complete";
 	case XBOXINPUT_USB_RUNTIME_RUMBLE_QUEUED: return "runtime_rumble_queued";
 	case XBOXINPUT_USB_RUNTIME_RUMBLE_COMPLETE: return "runtime_rumble_complete";
+	case XBOXINPUT_USB_READ_RECOVERY_SCHEDULED: return "read_recovery_scheduled";
+	case XBOXINPUT_USB_READ_RECOVERY_SUBMITTED: return "read_recovery_submitted";
+	case XBOXINPUT_USB_REANNOUNCE_REINIT: return "reannounce_reinit";
+	case XBOXINPUT_USB_GUIDE_ACK_SENT: return "guide_ack_sent";
 	default: return step >= XBOXINPUT_USB_POWERA_STAGE ? "powera_init_stage" : "unknown";
 	}
 }
@@ -970,6 +980,7 @@ static DWORD XboxInputLogThread(PVOID) {
 	LONG writtenProbeSerial = 0;
 #endif
 	DWORD lastMirrorTick = 0;
+	bool logDirty = true;
 	for (;;) {
 		XboxInputProcessControllerNotifications();
 #ifdef XBOXINPUT_RESTORE_WGC_MATCH
@@ -979,6 +990,7 @@ static DWORD XboxInputLogThread(PVOID) {
 				fprintf(file, "wgcDescriptorBranch=%08X->%08X\r\n",
 					g_xboxInputWgcOpcodeBefore, g_xboxInputWgcOpcodeAfter);
 				wroteWgcPatchState = XboxInputFinishLogWrite(file);
+				if (wroteWgcPatchState) logDirty = true;
 			}
 		}
 #endif
@@ -987,8 +999,10 @@ static DWORD XboxInputLogThread(PVOID) {
 			FILE* file = XboxInputOpenLog(false, "a");
 			if (file) {
 				fprintf(file, "stage=%ld\r\n", stage);
-				if (XboxInputFinishLogWrite(file))
+				if (XboxInputFinishLogWrite(file)) {
 					written = stage;
+					logDirty = true;
+				}
 			}
 		}
 		DWORD guideCaller = g_xboxInputGuideCaller;
@@ -1002,6 +1016,7 @@ static DWORD XboxInputLogThread(PVOID) {
 				if (XboxInputFinishLogWrite(file)) {
 					writtenGuideCaller = guideCaller;
 					writtenGuideUiState = guideUiState;
+					logDirty = true;
 				}
 			}
 		}
@@ -1014,136 +1029,142 @@ static DWORD XboxInputLogThread(PVOID) {
 			if (overflow) {
 				fprintf(overflow, "tick=%lu event=logger_overflow dropped=%ld\r\n",
 					GetTickCount(), dropped);
-				if (XboxInputFinishLogWrite(overflow))
+				if (XboxInputFinishLogWrite(overflow)) {
 					writtenEventSerial = eventSerial - XBOXINPUT_LOG_EVENT_COUNT;
+					logDirty = true;
+				}
 			}
 		}
-		while (writtenEventSerial < eventSerial) {
-			LONG wanted = writtenEventSerial + 1;
-			XboxInputLogEvent* event =
-				&g_xboxInputLogEvents[(wanted - 1) % XBOXINPUT_LOG_EVENT_COUNT];
-			if (event->serial != wanted)
-				break;
+		if (writtenEventSerial < eventSerial) {
 			FILE* file = XboxInputOpenLog(false, "a");
 			if (file) {
-				switch (event->type) {
-				case XBOXINPUT_LOG_CONTROLLER_DETECTED:
-					fprintf(file, "tick=%lu event=controller_detected vid=%04X pid=%04X model=%s interface=%u endpoints=%u\r\n",
-						event->tick,
-						(WORD)(event->value1 >> 16), (WORD)event->value1,
-						XboxInputKnownControllerName((WORD)(event->value1 >> 16),
-							(WORD)event->value1),
-						(BYTE)(event->value2 >> 8), (BYTE)event->value2);
-					break;
-				case XBOXINPUT_LOG_CONTROLLER_READY:
-					fprintf(file, "tick=%lu event=controller_ready user=%u context=%08X\r\n",
-						event->tick, (BYTE)event->value1, event->value2);
-					break;
-				case XBOXINPUT_LOG_CONTROLLER_REMOVED:
-					fprintf(file, "tick=%lu event=controller_removed user=%u\r\n",
-						event->tick, (BYTE)event->value1);
-					break;
-				case XBOXINPUT_LOG_USB_FAILURE:
-					fprintf(file, "tick=%lu event=usb_failure step=%u status=%08X\r\n",
-						event->tick, event->value1, event->value2);
-					break;
-				case XBOXINPUT_LOG_INIT_STEP:
-					fprintf(file, "tick=%lu event=init step=%u name=%s value=%08X\r\n",
-						event->tick, event->value1,
-						XboxInputInitStepName(event->value1), event->value2);
-					break;
-				case XBOXINPUT_LOG_USB_STEP:
-					fprintf(file, "tick=%lu event=usb_step step=%u name=%s value=%08X\r\n",
-						event->tick, event->value1,
-						XboxInputUsbStepName(event->value1), event->value2);
-					break;
-				case XBOXINPUT_LOG_FIRST_INPUT:
-					fprintf(file, "tick=%lu event=first_input user=%u packet=%u\r\n",
-						event->tick, event->value1, event->value2);
-					break;
-				case XBOXINPUT_LOG_OUTPUT_TRACE:
-					XboxInputWriteOutputTrace(file, event);
-					break;
-				case XBOXINPUT_LOG_OUTPUT:
-					fprintf(file, "tick=%lu event=output phase=%s session=%u user=%u command=%02X value=%08X submitted=%lu completed=%lu queue=%u active=%u stopped=%u rumbleErrors=%u\r\n",
-						event->tick, XboxInputOutputPhaseName(event->value1 >> 24), (BYTE)(event->value1 >> 16),
-						(BYTE)(event->value1 >> 8), (BYTE)event->value1,
-						event->value2, event->value3, event->value4,
-						event->value5 & 0xFF, (event->value5 >> 8) & 1,
-						(event->value5 >> 9) & 1, event->value5 >> 16);
-					break;
-				case XBOXINPUT_LOG_RUMBLE:
-					fprintf(file, "tick=%lu event=rumble user=%u motors=%08X\r\n",
-						event->tick, event->value1, event->value2);
-					break;
-				case XBOXINPUT_LOG_NOTIFICATION:
-					fprintf(file, "tick=%lu event=disconnect_notification user=%u broadcast=%08X\r\n",
-						event->tick, event->value1, event->value2);
-					break;
-				case XBOXINPUT_LOG_NOTIFICATION_CANCELLED:
-					fprintf(file, "tick=%lu event=disconnect_notification_cancelled reason=%s remaining=%08X\r\n",
-						event->tick, event->value1 ? "timeout" : "reconnected",
-						event->value2);
-					break;
-				case XBOXINPUT_LOG_TITLE_UI_GATE:
-					fprintf(file, "tick=%lu event=title_ui_gate action=%s executableTitle=%08X xamTitle=%08X module=%08X namePrefix=%08X\r\n",
-						event->tick,
-						event->value1 == 0 ? "allowed" :
-						(event->value1 == 1 ? "skipped_emulator" :
-						(event->value1 == 2 ? "skipped_unknown_context" :
-						(event->value1 == 3 ? "skipped_title" : "worker_started"))),
-						event->value2, event->value3, event->value4, event->value5);
-					break;
-				case XBOXINPUT_LOG_CONFIG_PATH:
-					fprintf(file, "tick=%lu event=config_path state=%s path=%s\r\n",
-						event->tick,
-						event->value1 == 1 ? "loaded" :
-						(event->value1 == 2 ? "generated" : "unavailable"),
-						XBOXINPUT_CFG_PATH);
-					break;
-				case XBOXINPUT_LOG_PROFILE_DECISION: {
-					WORD vid = (WORD)(event->value1 >> 16);
-					WORD pid = (WORD)event->value1;
-					WORD revision = (WORD)(event->value2 >> 16);
-					XboxInputProfileMatchResult result =
-						(XboxInputProfileMatchResult)(event->value2 & 0xFFFF);
-					const XboxInputControllerProfile* profile =
-						XboxInputFindProfileById(vid, pid, 0);
-					fprintf(file,
-						"tick=%lu event=profile_decision vid=%04X pid=%04X revision=%04X "
-						"interface=%u alt=%u endpoints=%u class=%02X/%02X/%02X "
-						"usbStatus=%08X result=%s action=%s profile=%s transport=%s parser=%s init=%s "
-						"caps=%08X quirks=%08X expected=%u/%u/%u/%02X/%02X/%02X\r\n",
-						event->tick, vid, pid, revision,
-						(BYTE)(event->value3 >> 24), (BYTE)(event->value3 >> 16),
-						(BYTE)(event->value3 >> 8), (BYTE)event->value3,
-						(BYTE)(event->value4 >> 8), (BYTE)event->value4,
-						event->value5, XboxInputProfileMatchResultName(result),
-						result == XBOXINPUT_PROFILE_MATCHED ? "claim_candidate" : "observe_only",
-						profile ? profile->name : "none",
-						profile ? XboxInputTransportName(profile->transport) : "none",
-						profile ? XboxInputParserName(profile->parser) : "none",
-						profile ? XboxInputInitProfileName(profile->initProfile) : "none",
-						profile ? profile->capabilities : 0,
-						profile ? profile->quirks : 0,
-						profile ? profile->interfaceIdentity.number : 0,
-						profile ? profile->interfaceIdentity.alternateSetting : 0,
-						profile ? profile->interfaceIdentity.endpointCount : 0,
-						profile ? profile->interfaceIdentity.interfaceClass : 0,
-						profile ? profile->interfaceIdentity.interfaceSubClass : 0,
-						profile ? profile->interfaceIdentity.interfaceProtocol : 0);
-					break;
+				LONG batchLast = writtenEventSerial;
+				while (batchLast < eventSerial) {
+					LONG wanted = batchLast + 1;
+					XboxInputLogEvent* event =
+						&g_xboxInputLogEvents[(wanted - 1) % XBOXINPUT_LOG_EVENT_COUNT];
+					if (event->serial != wanted)
+						break;
+					switch (event->type) {
+					case XBOXINPUT_LOG_CONTROLLER_DETECTED:
+						fprintf(file, "tick=%lu event=controller_detected vid=%04X pid=%04X model=%s interface=%u endpoints=%u\r\n",
+							event->tick,
+							(WORD)(event->value1 >> 16), (WORD)event->value1,
+							XboxInputKnownControllerName((WORD)(event->value1 >> 16),
+								(WORD)event->value1),
+							(BYTE)(event->value2 >> 8), (BYTE)event->value2);
+						break;
+					case XBOXINPUT_LOG_CONTROLLER_READY:
+						fprintf(file, "tick=%lu event=controller_ready user=%u context=%08X\r\n",
+							event->tick, (BYTE)event->value1, event->value2);
+						break;
+					case XBOXINPUT_LOG_CONTROLLER_REMOVED:
+						fprintf(file, "tick=%lu event=controller_removed user=%u\r\n",
+							event->tick, (BYTE)event->value1);
+						break;
+					case XBOXINPUT_LOG_USB_FAILURE:
+						fprintf(file, "tick=%lu event=usb_failure step=%u status=%08X\r\n",
+							event->tick, event->value1, event->value2);
+						break;
+					case XBOXINPUT_LOG_INIT_STEP:
+						fprintf(file, "tick=%lu event=init step=%u name=%s value=%08X\r\n",
+							event->tick, event->value1,
+							XboxInputInitStepName(event->value1), event->value2);
+						break;
+					case XBOXINPUT_LOG_USB_STEP:
+						fprintf(file, "tick=%lu event=usb_step step=%u name=%s value=%08X\r\n",
+							event->tick, event->value1,
+							XboxInputUsbStepName(event->value1), event->value2);
+						break;
+					case XBOXINPUT_LOG_FIRST_INPUT:
+						fprintf(file, "tick=%lu event=first_input user=%u packet=%u\r\n",
+							event->tick, event->value1, event->value2);
+						break;
+					case XBOXINPUT_LOG_OUTPUT_TRACE:
+						XboxInputWriteOutputTrace(file, event);
+						break;
+					case XBOXINPUT_LOG_OUTPUT:
+						fprintf(file, "tick=%lu event=output phase=%s session=%u user=%u command=%02X value=%08X submitted=%lu completed=%lu queue=%u active=%u stopped=%u rumbleErrors=%u\r\n",
+							event->tick, XboxInputOutputPhaseName(event->value1 >> 24), (BYTE)(event->value1 >> 16),
+							(BYTE)(event->value1 >> 8), (BYTE)event->value1,
+							event->value2, event->value3, event->value4,
+							event->value5 & 0xFF, (event->value5 >> 8) & 1,
+							(event->value5 >> 9) & 1, event->value5 >> 16);
+						break;
+					case XBOXINPUT_LOG_RUMBLE:
+						fprintf(file, "tick=%lu event=rumble user=%u motors=%08X\r\n",
+							event->tick, event->value1, event->value2);
+						break;
+					case XBOXINPUT_LOG_NOTIFICATION:
+						fprintf(file, "tick=%lu event=disconnect_notification user=%u broadcast=%08X\r\n",
+							event->tick, event->value1, event->value2);
+						break;
+					case XBOXINPUT_LOG_NOTIFICATION_CANCELLED:
+						fprintf(file, "tick=%lu event=disconnect_notification_cancelled reason=%s remaining=%08X\r\n",
+							event->tick, event->value1 ? "timeout" : "reconnected",
+							event->value2);
+						break;
+					case XBOXINPUT_LOG_TITLE_UI_GATE:
+						fprintf(file, "tick=%lu event=title_ui_gate action=%s executableTitle=%08X xamTitle=%08X module=%08X namePrefix=%08X\r\n",
+							event->tick,
+							event->value1 == 0 ? "allowed" :
+							(event->value1 == 1 ? "skipped_emulator" :
+							(event->value1 == 2 ? "skipped_unknown_context" :
+							(event->value1 == 3 ? "skipped_title" : "worker_started"))),
+							event->value2, event->value3, event->value4, event->value5);
+						break;
+					case XBOXINPUT_LOG_CONFIG_PATH:
+						fprintf(file, "tick=%lu event=config_path state=%s path=%s\r\n",
+							event->tick,
+							event->value1 == 1 ? "loaded" :
+							(event->value1 == 2 ? "generated" : "unavailable"),
+							XBOXINPUT_CFG_PATH);
+						break;
+					case XBOXINPUT_LOG_PROFILE_DECISION: {
+						WORD vid = (WORD)(event->value1 >> 16);
+						WORD pid = (WORD)event->value1;
+						WORD revision = (WORD)(event->value2 >> 16);
+						XboxInputProfileMatchResult result =
+							(XboxInputProfileMatchResult)(event->value2 & 0xFFFF);
+						const XboxInputControllerProfile* profile =
+							XboxInputFindProfileById(vid, pid, 0);
+						fprintf(file,
+							"tick=%lu event=profile_decision vid=%04X pid=%04X revision=%04X "
+							"interface=%u alt=%u endpoints=%u class=%02X/%02X/%02X "
+							"usbStatus=%08X result=%s action=%s profile=%s transport=%s parser=%s init=%s "
+							"caps=%08X quirks=%08X expected=%u/%u/%u/%02X/%02X/%02X\r\n",
+							event->tick, vid, pid, revision,
+							(BYTE)(event->value3 >> 24), (BYTE)(event->value3 >> 16),
+							(BYTE)(event->value3 >> 8), (BYTE)event->value3,
+							(BYTE)(event->value4 >> 8), (BYTE)event->value4,
+							event->value5, XboxInputProfileMatchResultName(result),
+							result == XBOXINPUT_PROFILE_MATCHED ? "claim_candidate" : "observe_only",
+							profile ? profile->name : "none",
+							profile ? XboxInputTransportName(profile->transport) : "none",
+							profile ? XboxInputParserName(profile->parser) : "none",
+							profile ? XboxInputInitProfileName(profile->initProfile) : "none",
+							profile ? profile->capabilities : 0,
+							profile ? profile->quirks : 0,
+							profile ? profile->interfaceIdentity.number : 0,
+							profile ? profile->interfaceIdentity.alternateSetting : 0,
+							profile ? profile->interfaceIdentity.endpointCount : 0,
+							profile ? profile->interfaceIdentity.interfaceClass : 0,
+							profile ? profile->interfaceIdentity.interfaceSubClass : 0,
+							profile ? profile->interfaceIdentity.interfaceProtocol : 0);
+						break;
+					}
+					default:
+						fprintf(file, "tick=%lu event=unknown type=%u value1=%08X value2=%08X\r\n",
+							event->tick, event->type, event->value1, event->value2);
+						break;
+					}
+					batchLast = wanted;
 				}
-				default:
-					fprintf(file, "tick=%lu event=unknown type=%u value1=%08X value2=%08X\r\n",
-						event->tick, event->type, event->value1, event->value2);
-					break;
+				if (XboxInputFinishLogWrite(file)) {
+					writtenEventSerial = batchLast;
+					logDirty = true;
 				}
-				if (XboxInputFinishLogWrite(file))
-					writtenEventSerial = wanted;
 			}
-			else
-				break; // Storage is not ready yet; retry this record next pass.
 		}
 #ifdef XBOXINPUT_COMPAT_PROBE
 		LONG probeSerial = g_xboxInputCompatProbeSerial;
@@ -1172,12 +1193,14 @@ static DWORD XboxInputLogThread(PVOID) {
 				break; // Storage is not ready yet; retry this record next pass.
 		}
 #endif
-		// Re-copy periodically even when no new event was generated. This lets a USB
-		// device connected after boot receive the complete existing HDD log.
+		// Mirror promptly when new events were written, and probe at a low cadence
+		// otherwise so we do not hammer USB storage ports while controllers are active.
 		DWORD mirrorTick = GetTickCount();
-		if ((DWORD)(mirrorTick - lastMirrorTick) >= 2000) {
+		const DWORD mirrorInterval = logDirty ? 3000 : 15000;
+		if ((DWORD)(mirrorTick - lastMirrorTick) >= mirrorInterval) {
 			XboxInputMirrorLogsToOtherStorage();
 			lastMirrorTick = mirrorTick;
+			logDirty = false;
 		}
 		Sleep(250);
 	}
@@ -2575,8 +2598,10 @@ static XboxInputUsbInterfaceIdentity XboxInputInterfaceIdentity(
 // been queued for the new one. Claims now receive a fresh fixed session slot and
 // teardown retires it for the rest of the boot. The attempt cap remains a second
 // boundary against devices that repeatedly bounce during enumeration.
-#define GIP_CLAIM_MAX_ATTEMPTS 3
+#define GIP_CLAIM_MAX_ATTEMPTS 8
+#define GIP_CLAIM_COOLDOWN_RESET_MS 15000
 static int g_gipClaimAttempts = 0;
+static DWORD g_gipLastClaimTick = 0;
 #define GIP_READ_BUF_SIZE 64
 #define GIP_TX_BUFS 12
 // PowerA 24C6:543A needs a host-initiated POWER packet before ANNOUNCE and a
@@ -2593,7 +2618,6 @@ enum PowerAInitStage {
 	POWERA_INIT_RUMBLE_STOP,
 	POWERA_INIT_COMPLETE,
 };
-static uint32_t g_gipChunkTotal = 0;
 
 // ---- unified controller-session ownership ----------------------------------
 //
@@ -2660,6 +2684,11 @@ struct GipSessionSlot {
 	int                     inputsSeen;
 	int                     readErrors;
 	bool                    readLoopStopped;
+	DWORD                   readLock;
+	XboxInputReadResilience readResilience;
+	volatile LONG           readPendingPermanentRetire;
+	volatile LONG           xamRegistered;
+	uint32_t                chunkTotal;
 	uint16_t                vendorId;
 	uint16_t                productId;
 	volatile LONG           earlyPowerBusy;
@@ -2737,8 +2766,9 @@ static GipSessionSlot* GipReservePrimarySession(
 	GipSessionSlot* session = GipFindFreeSession();
 	if (!session || !profile || !handle)
 		return 0;
-memset(session, 0, sizeof(*session));
+	memset(session, 0, sizeof(*session));
 	session->output.Initialize();
+	session->readResilience.Reset(GetTickCount());
 	__sync();
 	session->reserved = true;
 	session->primary = true;
@@ -2840,7 +2870,76 @@ static bool IsSupportedGipGamepad(uint16_t vid, uint16_t pid) {
 	return XboxInputFindProfileById(vid, pid, 0) != 0;
 }
 
+static void GipServiceSessionMaintenance(GipSessionSlot* session, DWORD now);
+#define XBOXINPUT_SESSION_MAINTENANCE_HOOK 1
 #include "gip_output_transport.inl"
+
+static int32_t GipStartPrimaryRead(HidControllerExtension* ext, uint16_t packetSize);
+static int32_t GipSessionStartRead(GipSessionSlot* session);
+static void GipRetireDeadSessionPassive(GipSessionSlot* session);
+
+static void GipSubmitReadOnUsbDpc(PVOID, PVOID context, PVOID, PVOID) {
+	GipSessionSlot* session = (GipSessionSlot*)context;
+	if (!session || !session->reserved || !session->ext.deviceHandle ||
+		session->readLoopStopped || session->runtime.stopping ||
+		session->readResilience.permanentlyStopped)
+		return;
+	if (session->primary) {
+		uint16_t packetSize = session->runtime.profile
+			? session->runtime.profile->endpointIdentity.maximumPacketSize
+			: GIP_READ_BUF_SIZE;
+		GipStartPrimaryRead(&session->ext, packetSize);
+	}
+	else {
+		GipSessionStartRead(session);
+	}
+}
+
+static int32_t GipQueueReadViaUsbDpc(GipSessionSlot* session) {
+	if (!session || !session->reserved || !session->ext.deviceHandle ||
+		session->readLoopStopped || session->runtime.stopping)
+		return -1;
+#if XBOXINPUT_USB_DPC_SUBMIT
+	if (!KeCallAndWaitForDpcRoutinePtr)
+		return -1;
+	return KeCallAndWaitForDpcRoutinePtr(GipSubmitReadOnUsbDpc, session,
+		XBOXINPUT_USB_DPC_PROCESSOR, NULL, NULL);
+#else
+	GipSubmitReadOnUsbDpc(NULL, session, NULL, NULL);
+	return 0;
+#endif
+}
+
+static void GipServiceSessionMaintenance(GipSessionSlot* session, DWORD now) {
+	if (!session || !session->reserved)
+		return;
+
+	// If the interrupt-IN read loop paused to avoid raised-IRQL starvation
+	// during a transient USB glitch, re-arm a single read via Processor-2 DPC
+	// once the backoff expires (as long as the device has not been removed).
+	bool doRecovery = false;
+	DWORD recoveryAttempt = 0;
+	BYTE readIrql = KfAcquireSpinLock(&session->readLock);
+	if (!session->readLoopStopped && !session->runtime.stopping &&
+		session->ext.deviceHandle && session->readResilience.IsRecoveryDue(now)) {
+		session->readResilience.BeginRecoverySubmit(now);
+		recoveryAttempt = session->readResilience.recoveryAttempts;
+		doRecovery = true;
+	}
+	KfReleaseSpinLock(&session->readLock, readIrql);
+	if (doRecovery) {
+		XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
+			XBOXINPUT_USB_READ_RECOVERY_SUBMITTED, recoveryAttempt);
+		GipQueueReadViaUsbDpc(session);
+	}
+
+	// If all passive recovery attempts failed without a single productive
+	// packet (and UsbdRemoveDeviceComplete never arrived), unregister the dead
+	// virtual controller cleanly so the user is not stuck with frozen buttons.
+	if (InterlockedCompareExchange(&session->readPendingPermanentRetire, 0, 1) == 1) {
+		GipRetireDeadSessionPassive(session);
+	}
+}
 
 static void GipRegisterWithXam();
 static int GipStartPostIdentifyStartup(GipSessionSlot* session);
@@ -2992,6 +3091,8 @@ static void GipRegisterWithXam() {
 	g_gipRuntime.playerIndex = userIndex;
 	g_gipRuntime.deviceContext = context;
 	XboxInputRuntimeSetReady(&g_gipRuntime, userIndex != 0xFF);
+	if (userIndex < 4)
+		InterlockedExchange(&g_gipPrimarySession->xamRegistered, 1);
 	XboxInputCancelRemovedControllerNotification(userIndex);
 	XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP, XBOXINPUT_USB_XAM_REGISTER,
 		((DWORD)userIndex << 24) | (context & 0x00FFFFFF));
@@ -3002,16 +3103,43 @@ static void GipRegisterWithXam() {
 
 static void GipUnregisterFromXam() {
 	XboxInputRuntimeSetReady(&g_gipRuntime, false);
-	if (g_gipRuntime.playerIndex == 0xFF)
+	if (InterlockedCompareExchange(&g_gipPrimarySession->xamRegistered, 0, 1) != 1) {
+		g_gipRuntime.playerIndex = 0xFF;
+		g_gipRuntime.deviceContext = 0;
 		return;
-	int idx = (int)(g_gipRuntime.deviceContext - 0x0000000010000005);
-	XamUserBindDeviceCallback(0xa7553952 + idx,
-		g_gipRuntime.deviceContext, 0, true, 0);
+	}
+	const uint32_t context = g_gipRuntime.deviceContext;
+	g_gipRuntime.playerIndex = 0xFF;
+	g_gipRuntime.deviceContext = 0;
+	if (context >= 0x10000005u && context < 0x10000009u) {
+		int idx = (int)(context - 0x10000005u);
+		XamUserBindDeviceCallback(0xa7553952 + idx, context, 0, true, 0);
+	}
 	// XBOXINPUT_DBG, not XBOXINPUT_LOG: only caller is UsbdRemoveDeviceCompleteHook, and DbgPrint
 	// inside the USB removal completion is the freeze suspect. See the banner there.
 	XBOXINPUT_DBG("XBOXINPUT: removed virtual gamepad from XAM\r\n");
-	g_gipRuntime.playerIndex = 0xFF;
-	g_gipRuntime.deviceContext = 0;
+}
+
+static void GipRetireDeadSessionPassive(GipSessionSlot* session) {
+	if (!session || !session->reserved || session->runtime.stopping)
+		return;
+	const uint8_t removedUser = session->runtime.playerIndex;
+	const uint32_t removedContext = session->runtime.deviceContext;
+	XboxInputRuntimeSetReady(&session->runtime, false);
+	session->runtime.stopping = true;
+	session->readLoopStopped = true;
+	GipStopOutput(session);
+	__sync();
+	if (InterlockedCompareExchange(&session->xamRegistered, 0, 1) == 1 &&
+		removedContext >= 0x10000005u && removedContext < 0x10000009u) {
+		int idx = (int)(removedContext - 0x10000005u);
+		XamUserBindDeviceCallback(0xa7553952 + idx, removedContext, 0, true, 0);
+	}
+	XboxInputRetireRuntime(&session->runtime);
+	if (removedUser < 4) {
+		XboxInputQueueRemovedControllerNotification(removedUser);
+		XboxInputQueueLogEvent(XBOXINPUT_LOG_CONTROLLER_REMOVED, removedUser, 0);
+	}
 }
 
 static void GipSessionRegisterWithXam(GipSessionSlot* session) {
@@ -3031,49 +3159,36 @@ static void GipSessionRegisterWithXam(GipSessionSlot* session) {
 		session->runtime.playerIndex = user;
 		session->runtime.deviceContext = context;
 		XboxInputRuntimeSetReady(&session->runtime, user != 0xFF);
-		XboxInputCancelRemovedControllerNotification(user);
-		if (XboxInputRuntimeIsReady(&session->runtime))
+		if (XboxInputRuntimeIsReady(&session->runtime) && user < 4) {
+			InterlockedExchange(&session->xamRegistered, 1);
 			XboxInputQueueLogEvent(XBOXINPUT_LOG_CONTROLLER_READY, user, context);
+		}
+		XboxInputCancelRemovedControllerNotification(user);
 		return;
 	}
 }
 
 //
+// ACK a chunked or internal packet. Layout is struct gip_pkt_acknowledge,
+// refs/xone/bus/protocol.c:70-77. Uses the shared XDK-neutral helper so both
+// chunked IDENTIFY replies and non-chunked ACK-flagged commands (such as Guide
+// virtual key 0x07 on Xbox Series controllers) send exact byte-for-byte ACKs.
+//
+static void GipSessionSendAck(GipSessionSlot* session, const GipHeader* in) {
+	if (!session || !in)
+		return;
+	BYTE payload[9];
+	XboxInputBuildGipAckPayload(in->command, in->options, in->packetLength,
+		in->chunkOffset, &session->chunkTotal, payload);
+	const uint8_t ackOptions = (uint8_t)(GIP_OPT_INTERNAL | (in->options & GIP_OPT_CLIENT_MASK));
+	GipSessionSendSeq(session, GIP_CMD_ACKNOWLEDGE, ackOptions,
+		in->sequence, payload, sizeof(payload));
+}
 
-//
-// ACK a chunked packet. Layout is struct gip_pkt_acknowledge,
-// refs/xone/bus/protocol.c:70-77 - and it matches the captured bytes exactly:
-//   00 04 20 3A 00 00 00 B1 00
-//   => unknown=0, command=0x04, options=0x20, length=58, pad, remaining=177 (235-58)
-//
 static void GipSendAck(deviceHandle* h, const GipHeader* in) {
-	// refs/xone/auth/... gip_acknowledge_pkt: hdr.sequence = ack->sequence.
-	// The ACK must ECHO the sequence it is acknowledging, not allocate a new one.
-	uint32_t received;
-
-	if (in->options & GIP_OPT_CHUNK_START) {
-		// On the first chunk the offset field carries the TOTAL length.
-		g_gipChunkTotal = in->chunkOffset;
-		received = in->packetLength;
-	}
-	else {
-		received = in->chunkOffset + in->packetLength;
-	}
-
-	uint32_t remaining = (g_gipChunkTotal > received) ? (g_gipChunkTotal - received) : 0;
-
-	BYTE p[9];
-	p[0] = 0x00;
-	p[1] = in->command;
-	p[2] = GIP_OPT_INTERNAL;             // client id 0
-	p[3] = (BYTE)(received & 0xFF);      // le16
-	p[4] = (BYTE)((received >> 8) & 0xFF);
-	p[5] = 0x00;
-	p[6] = 0x00;
-	p[7] = (BYTE)(remaining & 0xFF);     // le16
-	p[8] = (BYTE)((remaining >> 8) & 0xFF);
-
-	GipSendSeq(h, GIP_CMD_ACKNOWLEDGE, GIP_OPT_INTERNAL, in->sequence, p, sizeof(p));
+	if (!h || h != g_gipExt.deviceHandle)
+		return;
+	GipSessionSendAck(g_gipPrimarySession, in);
 }
 
 //
@@ -3110,26 +3225,33 @@ static void GipHandleTransfer(const BYTE* data, int len) {
 				XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP, XBOXINPUT_USB_ANNOUNCE,
 					hdr.sequence);
 			// Payload offsets 8-11 are VID/PID little-endian - verified in the capture.
-			// The controller will keep announcing until it sees IDENTIFY.  Re-send it
-			// at a modest rate until the first IDENTIFY reply proves the packet arrived.
-			// This recovers a transient first-transfer loss without re-claiming or
-			// resetting the USB device (both are unsafe while a prior TRB may be live).
+			// The controller announces whenever it boots or resets its GIP state.
+			// Allow both initial retry and mid-session re-init after cooldown so a
+			// wired Series controller that resets mid-session recovers automatically.
 			DWORD now = GetTickCount();
-			bool retryIdentify = g_gipIdentifySent && !g_gipIdentifyReplySeen &&
-				((DWORD)(now - g_gipLastIdentifyTick) >= 1000);
-			if (!g_gipIdentifySent || retryIdentify) {
+			bool isMidSessionReinit = false;
+			if (XboxInputShouldSendIdentifyOnAnnounce(g_gipIdentifySent,
+				g_gipIdentifyReplySeen, g_gipPoweredOn, g_gipLastIdentifyTick,
+				now, &isMidSessionReinit)) {
+				const bool retryIdentify = g_gipIdentifySent && !isMidSessionReinit;
+				if (isMidSessionReinit) {
+					g_gipIdentifyReplySeen = false;
+					g_gipPoweredOn = false;
+					XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
+						XBOXINPUT_USB_REANNOUNCE_REINIT, hdr.sequence);
+				}
 				if (hdr.packetLength >= 12)
 					XBOXINPUT_DBG("XBOXINPUT: GIP ANNOUNCE seq=%d VID=%04X PID=%04X\r\n",
 						hdr.sequence,
 						payload[8] | (payload[9] << 8),
 						payload[10] | (payload[11] << 8));
 				XBOXINPUT_DBG("XBOXINPUT: -> sending IDENTIFY%s\r\n",
-					retryIdentify ? " (retry)" : "");
+					isMidSessionReinit ? " (reinit)" : (retryIdentify ? " (retry)" : ""));
 				g_gipIdentifySent = true;
 				g_gipLastIdentifyTick = now;
-				g_gipChunkTotal = 0;
+				g_gipPrimarySession->chunkTotal = 0;
 				XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP, XBOXINPUT_USB_IDENTIFY_SENT,
-					retryIdentify ? 1 : 0);
+					isMidSessionReinit ? 2 : (retryIdentify ? 1 : 0));
 				GipSend(g_gipExt.deviceHandle, GIP_CMD_IDENTIFY, GIP_OPT_INTERNAL, 0, 0);
 			}
 			break;
@@ -3214,6 +3336,8 @@ static void GipHandleTransfer(const BYTE* data, int len) {
 			break;
 
 		case GIP_CMD_STATUS:
+			if (hdr.options & GIP_OPT_ACKNOWLEDGE)
+				GipSendAck(g_gipExt.deviceHandle, &hdr);
 			if (hdr.packetLength >= 1) {
 				XBOXINPUT_DBG("XBOXINPUT: GIP STATUS 0x%02X (%s)\r\n",
 					payload[0], (payload[0] & 0x80) ? "connected" : "DISCONNECTED");
@@ -3224,6 +3348,11 @@ static void GipHandleTransfer(const BYTE* data, int len) {
 			break;
 
 		case GIP_CMD_VIRTUAL_KEY: {
+			if (hdr.options & GIP_OPT_ACKNOWLEDGE) {
+				GipSendAck(g_gipExt.deviceHandle, &hdr);
+				XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
+					XBOXINPUT_USB_GUIDE_ACK_SENT, hdr.sequence);
+			}
 			bool pending = false;
 			XboxInputApplyGipGuidePayload(payload, (int)hdr.packetLength,
 				&g_gipRuntime.guideDown, &pending);
@@ -3281,18 +3410,6 @@ static void GipHandleTransfer(const BYTE* data, int len) {
 // Minimal gamepad-only GIP path for additional controller sessions.  Authentication
 // packets are intentionally not shared with the gamepad path: official
 // wired Microsoft gamepads become ready after IDENTIFY/POWER and stream INPUT.
-static void GipSessionSendAck(GipSessionSlot* session, const GipHeader* in) {
-	uint32_t total = (in->options & GIP_OPT_CHUNK_START) ? in->chunkOffset : 0;
-	uint32_t received = (in->options & GIP_OPT_CHUNK_START) ?
-		in->packetLength : in->chunkOffset + in->packetLength;
-	uint32_t remaining = (total > received) ? total - received : 0;
-	BYTE payload[9] = { 0x00, in->command, GIP_OPT_INTERNAL,
-		(BYTE)received, (BYTE)(received >> 8), 0, 0,
-		(BYTE)remaining, (BYTE)(remaining >> 8) };
-	GipSessionSendSeq(session, GIP_CMD_ACKNOWLEDGE, GIP_OPT_INTERNAL,
-		in->sequence, payload, sizeof(payload));
-}
-
 static void GipSessionHandleTransfer(GipSessionSlot* session, const BYTE* data, int len) {
 	if (!session)
 		return;
@@ -3309,11 +3426,19 @@ static void GipSessionHandleTransfer(GipSessionSlot* session, const BYTE* data, 
 		switch (hdr.command) {
 		case GIP_CMD_ANNOUNCE: {
 			DWORD now = GetTickCount();
-			bool retry = session->identifySent && !session->identifyReplySeen &&
-				(DWORD)(now - session->lastIdentifyTick) >= 1000;
-			if (!session->identifySent || retry) {
+			bool isMidSessionReinit = false;
+			if (XboxInputShouldSendIdentifyOnAnnounce(session->identifySent,
+				session->identifyReplySeen, session->poweredOn,
+				session->lastIdentifyTick, now, &isMidSessionReinit)) {
+				if (isMidSessionReinit) {
+					session->identifyReplySeen = false;
+					session->poweredOn = false;
+					XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
+						XBOXINPUT_USB_REANNOUNCE_REINIT, hdr.sequence);
+				}
 				session->identifySent = true;
 				session->lastIdentifyTick = now;
+				session->chunkTotal = 0;
 				GipSessionSend(session, GIP_CMD_IDENTIFY, GIP_OPT_INTERNAL, 0, 0);
 			}
 			break;
@@ -3340,7 +3465,16 @@ static void GipSessionHandleTransfer(GipSessionSlot* session, const BYTE* data, 
 				GipSessionRegisterWithXam(session);
 			}
 			break;
+		case GIP_CMD_STATUS:
+			if (hdr.options & GIP_OPT_ACKNOWLEDGE)
+				GipSessionSendAck(session, &hdr);
+			break;
 		case GIP_CMD_VIRTUAL_KEY: {
+			if (hdr.options & GIP_OPT_ACKNOWLEDGE) {
+				GipSessionSendAck(session, &hdr);
+				XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
+					XBOXINPUT_USB_GUIDE_ACK_SENT, hdr.sequence);
+			}
 			bool pending = false;
 			XboxInputApplyGipGuidePayload(payload, (int)hdr.packetLength,
 				&session->runtime.guideDown, &pending);
@@ -3374,13 +3508,10 @@ static void GipSessionHandleTransfer(GipSessionSlot* session, const BYTE* data, 
 // Extension base is recovered by subtracting interruptTrb's offset (4), matching
 // upstream's interruptHandler convention.
 //
-// Budget of consecutive failed interrupt reads before the read loop gives up for good.
-// Small on purpose: the loop it bounds runs at raised IRQL, so every iteration is time
-// the rest of the console does not get. Reset to zero by any successful read.
-#define GIP_MAX_CONSECUTIVE_READ_ERRORS 4
-static int  g_gipReadErrors = 0;
-static bool g_gipReadLoopStopped = false;
-
+// Disconnect-freeze protection is enforced per-session by XboxInputReadResilience:
+// rapid unproductive bursts stop re-arming immediately in DPC so raised IRQL can
+// never starve the console, while passive backoff recovery (via Processor-2 DPC)
+// recovers transient USB glitches and spaced idle ZLPs never kill a live controller.
 enum GipPreReadInitStage {
 	GIP_PRE_READ_INIT_IDLE = 0,
 	GIP_PRE_READ_INIT_POWER,
@@ -3390,137 +3521,112 @@ enum GipPreReadInitStage {
 	GIP_PRE_READ_INIT_COMPLETE,
 };
 
-static void GipResumeAfterPreReadInit(GipSessionSlot* session);
+static void GipResumeAfterPreReadInit(GipSessionSlot* session, bool fromPassiveWorker);
 
 int32_t GipInterruptComplete(DWORD trbAddr, int32_t status) {
 	HidControllerExtension* ext = (HidControllerExtension*)((BYTE*)trbAddr - 4);
+	GipSessionSlot* session = GipSessionFromExtension(ext);
 
 	// Bail out before touching anything if the device is already gone. This callback
 	// can still fire once after teardown with a completion that was already in flight;
 	// parsing or re-arming at that point is a use-after-free.
-	if (!ext || !ext->deviceHandle || g_gipReadLoopStopped ||
-		g_gipRuntime.stopping ||
-		GipSessionFromExtension(ext) != g_gipPrimarySession)
+	if (!ext || !ext->deviceHandle || !session || session != g_gipPrimarySession ||
+		session->readLoopStopped || session->runtime.stopping)
 		return 0;
-	const XboxInputControllerProfile* completionProfile = g_gipRuntime.profile;
+	const XboxInputControllerProfile* completionProfile = session->runtime.profile;
 	const bool readBeforeInit = completionProfile &&
 		(completionProfile->quirks & XBOXINPUT_QUIRK_READ_BEFORE_INIT) != 0;
 	if (readBeforeInit)
-		InterlockedExchange(&g_gipPrimarySession->readBeforeInitPending, 2);
+		InterlockedExchange(&session->readBeforeInitPending, 2);
 
-	// -----------------------------------------------------------------------
-	// THE DISCONNECT FREEZE LIVED HERE. Do not remove this guard.
-	//
-	// This callback used to re-arm the transfer unconditionally, looking only at
-	// ext->deviceHandle and never at `status`. When the device goes away the
-	// in-flight read completes with an error, we re-queue, that read fails
-	// immediately too, and the completion fires again - an unbounded loop inside a
-	// USB completion callback, which runs at raised IRQL. One hardware thread gets
-	// pinned there, nothing else is scheduled on it, and the console dies by
-	// degrees: the render thread stops submitting, the GPU drains its ring and goes
-	// idle, D3D's watchdog misreports that as a GPU deadlock, and ~5 s later even
-	// xbdm is gone.
-	//
-	// ext->deviceHandle was not a sufficient guard because it is only cleared in
-	// UsbdRemoveDeviceComplete, which is downstream of the failing reads - and in
-	// the `passive` variant is never cleared at all. Both froze.
-	//
-	// Proof it is starvation and not a real GPU fault, from the `passive` run's
-	// register dump (docs/KNOWN_ISSUES.md, "Diagnostics that mislead"):
-	//     CP_RB_RPTR: 0x000010cb == CP_RB_WPTR: 0x000010cb   ring buffer EMPTY
-	//     CP_IB1_BUFSZ: 0, CP_IB2_BUFSZ: 0                   nothing pending
-	// The GPU had consumed every packet submitted and was waiting for more.
-	//
-	// So: a bounded number of consecutive failures, then stop for good. Bounded
-	// rather than zero-tolerance because a single transient error on an interrupt
-	// endpoint should not permanently kill a working controller.
-	// -----------------------------------------------------------------------
-	// `fix1` bounded ERROR completions only, and did not survive. So either the reads
-	// are not failing at all, or the loop is not the mechanism. The likely miss:
-	// a completion with status 0 and NO DATA. The buffer is memset before every read
-	// and GIP command 0x00 means end-of-data, so byte 0 still being zero after a
-	// successful completion means nothing arrived. That path reset the error counter
-	// and re-armed immediately - the same unbounded loop, just with status 0.
-	//
-	// So bound UNPRODUCTIVE completions, whatever their status, and reset only on a
-	// completion that actually delivered a packet.
-	bool productive = (status == 0 && g_gipReadBuf[0] != 0);
+	const DWORD now = GetTickCount();
+	bool productive = (status == 0 && session->readBuf[0] != 0);
 	if (readBeforeInit &&
-		InterlockedCompareExchange(&g_gipPrimarySession->preReadInitStage, 0, 0) !=
+		InterlockedCompareExchange(&session->preReadInitStage, 0, 0) !=
 		GIP_PRE_READ_INIT_COMPLETE) {
-		g_gipReadErrors = 0;
+		session->readErrors = 0;
 		if (productive) {
 			DWORD length = ext->interruptTrb.length;
-			if (length > sizeof(g_gipPrimarySession->deferredReadBuf))
-				length = sizeof(g_gipPrimarySession->deferredReadBuf);
-			memcpy(g_gipPrimarySession->deferredReadBuf, g_gipReadBuf, length);
-			g_gipPrimarySession->deferredReadLength = length;
+			if (length > sizeof(session->deferredReadBuf))
+				length = sizeof(session->deferredReadBuf);
+			memcpy(session->deferredReadBuf, session->readBuf, length);
+			session->deferredReadLength = length;
 			__sync();
-			g_gipPrimarySession->deferredReadValid = true;
+			session->deferredReadValid = true;
 		}
 		__sync();
-		InterlockedExchange(&g_gipPrimarySession->readBeforeInitPending, 0);
-		if (InterlockedCompareExchange(&g_gipPrimarySession->preReadInitStage, 0, 0) ==
+		InterlockedExchange(&session->readBeforeInitPending, 0);
+		if (InterlockedCompareExchange(&session->preReadInitStage, 0, 0) ==
 			GIP_PRE_READ_INIT_COMPLETE &&
-			InterlockedCompareExchange(
-				&g_gipPrimarySession->readBeforeInitPending, 3, 0) == 0)
-			GipResumeAfterPreReadInit(g_gipPrimarySession);
+			InterlockedCompareExchange(&session->readBeforeInitPending, 3, 0) == 0)
+			GipResumeAfterPreReadInit(session, false);
 		return status;
 	}
 	if (productive) {
-		g_gipReadErrors = 0;
-		GipHandleTransfer(g_gipReadBuf, (int)ext->interruptTrb.length);
+		session->readErrors = 0;
+		BYTE readIrql = KfAcquireSpinLock(&session->readLock);
+		session->readResilience.OnCompletion(0, true, now);
+		KfReleaseSpinLock(&session->readLock, readIrql);
+		GipHandleTransfer(session->readBuf, (int)ext->interruptTrb.length);
 	}
-	else if (++g_gipReadErrors >= GIP_MAX_CONSECUTIVE_READ_ERRORS) {
-		XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
-			XBOXINPUT_USB_READ_LOOP_STOPPED, status);
-		// Preserve the handle identity for the removal hook. Losing it here
-		// would bypass our permanent-session retirement policy.
-		g_gipReadLoopStopped = true;
-		GipStopOutput(g_gipPrimarySession);
-		// Report HERE, not from the removal hook. fix1 put the confirmation print in
-		// UsbdRemoveDeviceCompleteHook, which never ran, so a silent log could not be
-		// told apart from a guard that never fired. One line, once per boot.
-		static bool reported = false;
-		if (!reported) {
-			reported = true;
-			XBOXINPUT_LOG("XBOXINPUT: read loop STOPPED after %d unproductive completions "
-				"(last status 0x%08X) - disconnect guard fired\r\n",
-				GIP_MAX_CONSECUTIVE_READ_ERRORS, status);
+	else {
+		BYTE readIrql = KfAcquireSpinLock(&session->readLock);
+		XboxInputReadDecision decision =
+			session->readResilience.OnCompletion(status, false, now);
+		DWORD recoveryAttempt = session->readResilience.recoveryAttempts;
+		KfReleaseSpinLock(&session->readLock, readIrql);
+		if (decision == XBOXINPUT_READ_PAUSE_FOR_RECOVERY) {
+			XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
+				XBOXINPUT_USB_READ_RECOVERY_SCHEDULED,
+				((DWORD)recoveryAttempt << 24) | ((DWORD)status & 0x00FFFFFF));
+			return status;
 		}
-		return status;
-	}
-	else if (status != 0 && g_gipPacketsSeen < 4) {
-		XBOXINPUT_DBG("XBOXINPUT: GIP read status 0x%08X\r\n", status);
+		if (decision == XBOXINPUT_READ_STOP_PERMANENTLY) {
+			XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
+				XBOXINPUT_USB_READ_LOOP_STOPPED, status);
+			// Preserve the handle identity for the removal hook. Losing it here
+			// would bypass our permanent-session retirement policy.
+			session->readLoopStopped = true;
+			GipStopOutput(session);
+			InterlockedExchange(&session->readPendingPermanentRetire, 1);
+			return status;
+		}
+		if (status != 0 && session->packetsSeen < 4) {
+			XBOXINPUT_DBG("XBOXINPUT: GIP read status 0x%08X\r\n", status);
+		}
 	}
 
-	if (!ext->deviceHandle)
+	if (!ext->deviceHandle || session->readLoopStopped || session->runtime.stopping)
 		return 0;
 
 	// Zero before re-arming. interruptTrb.length is the REQUESTED size, not the number
 	// of bytes actually received, so the parser cannot know where real data ends. With a
 	// cleared buffer the leftover tail reads as command 0x00, which GipHandleTransfer
-	// treats as end-of-data. Without this we walked off into stale bytes and produced
-	// "GIP truncated pkt cmd=9B len=8877".
-	memset(g_gipReadBuf, 0, sizeof(g_gipReadBuf));
+	// treats as end-of-data.
+	memset(session->readBuf, 0, sizeof(session->readBuf));
 
 	ext->interruptTrb.savedEndpoint = ext->interruptTrb.endpoint;
 	ext->interruptTrb.length = GIP_READ_BUF_SIZE;
-	ext->interruptTrb.buffer = g_gipReadBuf;
+	ext->interruptTrb.buffer = session->readBuf;
 	ext->interruptTrb.callback = (DWORD)GipInterruptComplete;
+	ext->interruptTrb.flags = 1;
+
+	BYTE readIrql = KfAcquireSpinLock(&session->readLock);
+	session->readResilience.NoteSubmit(GetTickCount());
+	KfReleaseSpinLock(&session->readLock, readIrql);
 
 	// The return is an opaque token; only a completion can report failure.
 	if (readBeforeInit)
-		InterlockedExchange(&g_gipPrimarySession->readBeforeInitPending, 1);
+		InterlockedExchange(&session->readBeforeInitPending, 1);
 	int32_t queued = UsbdQueueAsyncTransfer(ext->deviceHandle, &ext->interruptTrb);
 
 	return queued;
 }
 
 static int32_t GipStartPrimaryRead(HidControllerExtension* ext, uint16_t packetSize) {
-	if (!ext || !ext->deviceHandle || g_gipReadLoopStopped ||
-		g_gipRuntime.stopping ||
-		GipSessionFromExtension(ext) != g_gipPrimarySession)
+	GipSessionSlot* session = GipSessionFromExtension(ext);
+	if (!ext || !ext->deviceHandle || !session || session != g_gipPrimarySession ||
+		session->readLoopStopped || session->runtime.stopping)
 		return -1;
 #ifdef XBOXINPUT_NO_READ
 	UNREFERENCED_PARAMETER(packetSize);
@@ -3528,15 +3634,18 @@ static int32_t GipStartPrimaryRead(HidControllerExtension* ext, uint16_t packetS
 #else
 	if (packetSize > GIP_READ_BUF_SIZE)
 		packetSize = GIP_READ_BUF_SIZE;
-	memset(g_gipReadBuf, 0, sizeof(g_gipReadBuf));
+	memset(session->readBuf, 0, sizeof(session->readBuf));
 	ext->interruptTrb.savedEndpoint = ext->interruptTrb.endpoint;
 	ext->interruptTrb.length = packetSize;
-	ext->interruptTrb.buffer = g_gipReadBuf;
+	ext->interruptTrb.buffer = session->readBuf;
 	ext->interruptTrb.callback = (DWORD)GipInterruptComplete;
 	ext->interruptTrb.flags = 1;
-	if (g_gipRuntime.profile &&
-		(g_gipRuntime.profile->quirks & XBOXINPUT_QUIRK_READ_BEFORE_INIT) != 0)
-		InterlockedExchange(&g_gipPrimarySession->readBeforeInitPending, 1);
+	BYTE readIrql = KfAcquireSpinLock(&session->readLock);
+	session->readResilience.NoteSubmit(GetTickCount());
+	KfReleaseSpinLock(&session->readLock, readIrql);
+	if (session->runtime.profile &&
+		(session->runtime.profile->quirks & XBOXINPUT_QUIRK_READ_BEFORE_INIT) != 0)
+		InterlockedExchange(&session->readBeforeInitPending, 1);
 	int32_t queued = UsbdQueueAsyncTransfer(ext->deviceHandle, &ext->interruptTrb);
 	XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP, XBOXINPUT_USB_READ_QUEUED, queued);
 	return queued;
@@ -3545,7 +3654,6 @@ static int32_t GipStartPrimaryRead(HidControllerExtension* ext, uint16_t packetS
 
 static int GipQueuePreReadInit(GipSessionSlot* session, LONG stage);
 static int32_t GipPreReadInitComplete(DWORD trbAddr, int32_t status);
-static int32_t GipSessionStartRead(GipSessionSlot* session);
 static int32_t GipSessionEarlyPowerComplete(DWORD trbAddr, int32_t status);
 
 static int GipStartPostIdentifyStartup(GipSessionSlot* session) {
@@ -3555,7 +3663,7 @@ static int GipStartPostIdentifyStartup(GipSessionSlot* session) {
 	return GipQueuePreReadInit(session, GIP_PRE_READ_INIT_POWER);
 }
 
-static void GipResumeAfterPreReadInit(GipSessionSlot* session) {
+static void GipResumeAfterPreReadInit(GipSessionSlot* session, bool fromPassiveWorker) {
 	if (!session || !session->reserved) {
 		if (session)
 			InterlockedExchange(&session->readBeforeInitPending, 0);
@@ -3573,6 +3681,10 @@ static void GipResumeAfterPreReadInit(GipSessionSlot* session) {
 	}
 	if (!session->ext.deviceHandle || !session->runtime.profile) {
 		InterlockedExchange(&session->readBeforeInitPending, 0);
+		return;
+	}
+	if (fromPassiveWorker) {
+		GipQueueReadViaUsbDpc(session);
 		return;
 	}
 	if (session->primary)
@@ -3697,20 +3809,16 @@ static int32_t GipPreReadInitComplete(DWORD trbAddr, int32_t status) {
 	if (profile &&
 		(profile->quirks & XBOXINPUT_QUIRK_READ_BEFORE_INIT) != 0) {
 		if (InterlockedCompareExchange(&session->readBeforeInitPending, 3, 0) == 0)
-			GipResumeAfterPreReadInit(session);
+			GipResumeAfterPreReadInit(session, true);
 		return status;
 	}
-	if (session->primary)
-		return GipStartPrimaryRead(&session->ext,
-			profile->endpointIdentity.maximumPacketSize);
-	return GipSessionStartRead(session);
+	return GipQueueReadViaUsbDpc(session);
 }
 
 static int32_t GipEarlyPowerComplete(DWORD trbAddr, int32_t status) {
 	if (trbAddr != (DWORD)&g_gipOutTrb)
 		return status;
 	deviceHandle* poweredHandle = g_gipEarlyPowerHandle;
-	uint16_t packetSize = g_gipEarlyPowerPacketSize;
 	g_gipEarlyPowerHandle = 0;
 	InterlockedExchange(&g_gipEarlyPowerBusy, 0);
 	XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP, XBOXINPUT_USB_EARLY_POWER_COMPLETE, status);
@@ -3724,7 +3832,7 @@ static int32_t GipEarlyPowerComplete(DWORD trbAddr, int32_t status) {
 		if (profile &&
 			(profile->quirks & XBOXINPUT_QUIRK_READ_BEFORE_INIT) != 0)
 			return status;
-		return GipStartPrimaryRead(&g_gipExt, packetSize);
+		return GipQueueReadViaUsbDpc(g_gipPrimarySession);
 	}
 	return status;
 }
@@ -3867,12 +3975,14 @@ int32_t GipSetConfigComplete(DWORD trbAddr, int32_t status) {
 		g_gipEarlyPowerPacketSize = pkt;
 		int32_t queueToken = GipEnqueueRaw(g_gipPrimarySession, g_gipEarlyPowerBuf,
 			sizeof(g_gipEarlyPowerBuf), (DWORD)GipEarlyPowerComplete);
-		// This API returns an opaque transfer token (009B121D on the tested
-		// console), NOT a zero/nonzero status. Only the completion callback says
-		// whether POWER succeeded; it alone may start the first IN read.
 		XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
 			XBOXINPUT_USB_EARLY_POWER_QUEUED, queueToken);
-		return 0;
+		if (queueToken == 0)
+			return 0;
+		// Enqueue rejected: fall back to starting the IN read immediately so the
+		// controller is not stranded without reads.
+		g_gipEarlyPowerHandle = 0;
+		InterlockedExchange(&g_gipEarlyPowerBusy, 0);
 	}
 	return readBeforeInit ? 0 : GipStartPrimaryRead(ext, pkt);
 }
@@ -3891,6 +4001,7 @@ static int32_t GipSessionInterruptComplete(DWORD trbAddr, int32_t status) {
 		(completionProfile->quirks & XBOXINPUT_QUIRK_READ_BEFORE_INIT) != 0;
 	if (readBeforeInit)
 		InterlockedExchange(&session->readBeforeInitPending, 2);
+	const DWORD now = GetTickCount();
 	const bool productive = status == 0 && session->readBuf[0] != 0;
 	if (readBeforeInit &&
 		InterlockedCompareExchange(&session->preReadInitStage, 0, 0) !=
@@ -3910,27 +4021,48 @@ static int32_t GipSessionInterruptComplete(DWORD trbAddr, int32_t status) {
 		if (InterlockedCompareExchange(&session->preReadInitStage, 0, 0) ==
 			GIP_PRE_READ_INIT_COMPLETE &&
 			InterlockedCompareExchange(&session->readBeforeInitPending, 3, 0) == 0)
-			GipResumeAfterPreReadInit(session);
+			GipResumeAfterPreReadInit(session, false);
 		return status;
 	}
 	if (productive) {
 		session->readErrors = 0;
+		BYTE readIrql = KfAcquireSpinLock(&session->readLock);
+		session->readResilience.OnCompletion(0, true, now);
+		KfReleaseSpinLock(&session->readLock, readIrql);
 		GipSessionHandleTransfer(session, session->readBuf, (int)ext->interruptTrb.length);
 	}
-	else if (++session->readErrors >= GIP_MAX_CONSECUTIVE_READ_ERRORS) {
-		XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
-			XBOXINPUT_USB_READ_LOOP_STOPPED, status);
-		session->readLoopStopped = true;
-		GipStopOutput(session);
-		return status;
+	else {
+		BYTE readIrql = KfAcquireSpinLock(&session->readLock);
+		XboxInputReadDecision decision =
+			session->readResilience.OnCompletion(status, false, now);
+		DWORD recoveryAttempt = session->readResilience.recoveryAttempts;
+		KfReleaseSpinLock(&session->readLock, readIrql);
+		if (decision == XBOXINPUT_READ_PAUSE_FOR_RECOVERY) {
+			XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
+				XBOXINPUT_USB_READ_RECOVERY_SCHEDULED,
+				((DWORD)recoveryAttempt << 24) | ((DWORD)status & 0x00FFFFFF));
+			return status;
+		}
+		if (decision == XBOXINPUT_READ_STOP_PERMANENTLY) {
+			XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
+				XBOXINPUT_USB_READ_LOOP_STOPPED, status);
+			session->readLoopStopped = true;
+			GipStopOutput(session);
+			InterlockedExchange(&session->readPendingPermanentRetire, 1);
+			return status;
+		}
 	}
-	if (!ext->deviceHandle)
+	if (!ext->deviceHandle || session->readLoopStopped || session->runtime.stopping)
 		return 0;
 	memset(session->readBuf, 0, sizeof(session->readBuf));
 	ext->interruptTrb.savedEndpoint = ext->interruptTrb.endpoint;
 	ext->interruptTrb.length = GIP_READ_BUF_SIZE;
 	ext->interruptTrb.buffer = session->readBuf;
 	ext->interruptTrb.callback = (DWORD)GipSessionInterruptComplete;
+	ext->interruptTrb.flags = 1;
+	BYTE readIrql = KfAcquireSpinLock(&session->readLock);
+	session->readResilience.NoteSubmit(GetTickCount());
+	KfReleaseSpinLock(&session->readLock, readIrql);
 	if (readBeforeInit)
 		InterlockedExchange(&session->readBeforeInitPending, 1);
 	return UsbdQueueAsyncTransfer(ext->deviceHandle, &ext->interruptTrb);
@@ -3947,6 +4079,9 @@ static int32_t GipSessionStartRead(GipSessionSlot* session) {
 	ext->interruptTrb.buffer = session->readBuf;
 	ext->interruptTrb.callback = (DWORD)GipSessionInterruptComplete;
 	ext->interruptTrb.flags = 1;
+	BYTE readIrql = KfAcquireSpinLock(&session->readLock);
+	session->readResilience.NoteSubmit(GetTickCount());
+	KfReleaseSpinLock(&session->readLock, readIrql);
 	if (session->runtime.profile &&
 		(session->runtime.profile->quirks & XBOXINPUT_QUIRK_READ_BEFORE_INIT) != 0)
 		InterlockedExchange(&session->readBeforeInitPending, 1);
@@ -3971,7 +4106,7 @@ static int32_t GipSessionEarlyPowerComplete(DWORD trbAddr, int32_t status) {
 		if (profile &&
 			(profile->quirks & XBOXINPUT_QUIRK_READ_BEFORE_INIT) != 0)
 			return status;
-		return GipSessionStartRead(session);
+		return GipQueueReadViaUsbDpc(session);
 	}
 	return status;
 }
@@ -4019,26 +4154,33 @@ static int32_t GipSessionSetConfigComplete(DWORD trbAddr, int32_t status) {
 		sizeof(session->earlyPowerBuf), (DWORD)GipSessionEarlyPowerComplete);
 	XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP,
 		XBOXINPUT_USB_EARLY_POWER_QUEUED, queueToken);
+	if (queueToken != 0 && !readBeforeInit)
+		return GipSessionStartRead(session);
 	return 0; // The callback starts the read unless the profile armed it first.
 }
 
 static int GipClaimAdditionalSession(deviceHandle* h, BYTE interfaceNumber,
-	const XboxInputControllerProfile* profile) {
+	const XboxInputControllerProfile* profile, uint16_t vendorId, uint16_t productId) {
 	GipSessionSlot* session = GipFindFreeSession();
 	if (!session || !profile)
 		return -1;
-memset(session, 0, sizeof(*session));
+	memset(session, 0, sizeof(*session));
 	session->output.Initialize();
+	session->readResilience.Reset(GetTickCount());
 	__sync();
 	session->reserved = true;
 	XboxInputInitializeRuntime(&session->runtime, profile);
 	session->runtime.lifecycle = XBOXINPUT_SESSION_INITIALIZING;
 	session->sequence = 1;
+	session->vendorId = vendorId;
+	session->productId = productId;
 	session->ext.deviceHandle = h;
 	session->ext.interfaceNumber = interfaceNumber;
 	session->ext.deviceType = 0;
 	session->ext.interruptTrb.flags = 1;
+#ifndef XBOXINPUT_KEEP_DRIVER
 	h->driver = &session->ext;
+#endif
 
 	typedef int(*usbd_add_complete_t)(deviceHandle*, int);
 	int result = UsbdAddDeviceCompleteDetour.GetOriginal<usbd_add_complete_t>()(h, 0);
@@ -4150,7 +4292,8 @@ int UsbdAddDeviceCompleteHook(deviceHandle* h, int status) {
 		XboxInputQueueLogEvent(XBOXINPUT_LOG_CONTROLLER_DETECTED,
 			((DWORD)detectedVid << 16) | detectedPid,
 			((DWORD)id->bInterfaceNumber << 8) | id->bNumEndpoints);
-		return GipClaimAdditionalSession(h, id->bInterfaceNumber, detectedProfile);
+		return GipClaimAdditionalSession(h, id->bInterfaceNumber, detectedProfile,
+			detectedVid, detectedPid);
 	}
 
 	// ---------------------------------------------------------------------
@@ -4180,6 +4323,10 @@ int UsbdAddDeviceCompleteHook(deviceHandle* h, int status) {
 	if (s_claimedOnce && status != 0)
 		return UsbdAddDeviceCompleteDetour.GetOriginal<decltype(&UsbdAddDeviceCompleteHook)>()(h, status);
 #endif
+	if (g_gipClaimAttempts > 0 &&
+		(DWORD)(GetTickCount() - g_gipLastClaimTick) >= GIP_CLAIM_COOLDOWN_RESET_MS) {
+		g_gipClaimAttempts = 0;
+	}
 	if (status != 0 && dd && id && h &&
 		g_gipClaimAttempts < GIP_CLAIM_MAX_ATTEMPTS && GipFindFreeSession()) {
 		uint16_t vid = detectedVid;
@@ -4197,6 +4344,7 @@ int UsbdAddDeviceCompleteHook(deviceHandle* h, int status) {
 				((DWORD)vid << 16) | pid);
 
 			g_gipClaimAttempts++;
+			g_gipLastClaimTick = GetTickCount();
 			XboxInputQueueLogEvent(XBOXINPUT_LOG_USB_STEP, XBOXINPUT_USB_CLAIM_BEGIN,
 				g_gipClaimAttempts);
 			XboxInputQueueLogEvent(XBOXINPUT_LOG_CONTROLLER_DETECTED,
@@ -4413,16 +4561,24 @@ NTSTATUS UsbdRemoveDeviceCompleteHook(deviceHandle* h) {
 			session->runtime.stopping = true;
 			session->runtime.guidePending = false;
 			session->runtime.guidePendingFlag = 0;
+			session->readLoopStopped = true;
+			InterlockedExchange(&session->readPendingPermanentRetire, 0);
+			{
+				BYTE readIrql = KfAcquireSpinLock(&session->readLock);
+				session->readResilience.Cancel();
+				KfReleaseSpinLock(&session->readLock, readIrql);
+			}
 			session->outOpen = false;
 			GipStopOutput(session);
 			__sync();
 			session->ext.deviceHandle = 0;
 			session->ext.cleanupDone = 1;
 			h->driver = 0;
-			if (session->runtime.playerIndex != 0xFF) {
-				int idx = (int)(session->runtime.deviceContext - 0x10000005);
-				XamUserBindDeviceCallback(0xa7553952 + idx,
-					session->runtime.deviceContext, 0, true, 0);
+			const uint32_t removedContext = session->runtime.deviceContext;
+			if (InterlockedCompareExchange(&session->xamRegistered, 0, 1) == 1 &&
+				removedContext >= 0x10000005u && removedContext < 0x10000009u) {
+				int idx = (int)(removedContext - 0x10000005u);
+				XamUserBindDeviceCallback(0xa7553952 + idx, removedContext, 0, true, 0);
 			}
 			XboxInputRetireRuntime(&session->runtime);
 			if (removedUser != 0xFF)
@@ -4458,6 +4614,13 @@ NTSTATUS UsbdRemoveDeviceCompleteHook(deviceHandle* h) {
 		XboxInputRuntimeSetReady(&g_gipRuntime, false);
 		g_gipRuntime.stopping = true;
 		g_gipRuntime.guidePendingFlag = 0;
+		g_gipPrimarySession->readLoopStopped = true;
+		InterlockedExchange(&g_gipPrimarySession->readPendingPermanentRetire, 0);
+		{
+			BYTE readIrql = KfAcquireSpinLock(&g_gipPrimarySession->readLock);
+			g_gipPrimarySession->readResilience.Cancel();
+			KfReleaseSpinLock(&g_gipPrimarySession->readLock, readIrql);
+		}
 		g_gipOutOpen = false;
 		GipStopOutput(g_gipPrimarySession);
 		__sync();
@@ -4538,21 +4701,20 @@ NTSTATUS UsbdRemoveDeviceCompleteHook(deviceHandle* h) {
 
 		// 5. Reset the session so a replug starts clean rather than resuming
 		//    half-initialised state.
-			g_gipIdentifySent = false;
-			g_gipIdentifyReplySeen = false;
-			g_gipLastIdentifyTick = 0;
-			g_gipPoweredOn = false;
+		g_gipIdentifySent = false;
+		g_gipIdentifyReplySeen = false;
+		g_gipLastIdentifyTick = 0;
+		g_gipPoweredOn = false;
 		g_gipGuideOverlayOpen = false;
-		g_gipChunkTotal = 0;
+		g_gipPrimarySession->chunkTotal = 0;
 		// g_gipClaimAttempts is deliberately NOT reset here. Refilling the budget on
 		// every teardown let a disconnect bounce-storm re-claim without limit, which is
 		// what re-queues a TRB the kernel still owns. Only a connection that reaches
-		// A fully ready connection refills it. See GIP_CLAIM_MAX_ATTEMPTS.
+		// ready state or cools down refills it. See GIP_CLAIM_MAX_ATTEMPTS.
 		g_gipPacketsSeen = 0;
 		g_gipInputsSeen = 0;
 		g_gipSeq = 1;
-		g_gipReadErrors = 0;
-		g_gipReadLoopStopped = false;
+		g_gipPrimarySession->readErrors = 0;
 		g_gipCapsLogged = 0;
 		g_gipCaps2Logged = 0;
 

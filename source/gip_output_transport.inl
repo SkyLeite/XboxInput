@@ -244,6 +244,9 @@ static DWORD WINAPI GipOutputWorker(PVOID) {
     if (callback) ((int32_t (*)(DWORD, int32_t))callback)(
      (DWORD)&session->outTrb, status);
    }
+#ifdef XBOXINPUT_SESSION_MAINTENANCE_HOOK
+   GipServiceSessionMaintenance(session, now);
+#endif
    irql = KfAcquireSpinLock(&session->outputLock);
    deviceHandle* handle = session->ext.deviceHandle;
    bool prepared = session->outOpen && handle && !session->runtime.stopping &&
