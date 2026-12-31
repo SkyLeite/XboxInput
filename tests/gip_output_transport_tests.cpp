@@ -11,7 +11,8 @@
 #include "../source/gip_input_readiness.h"
 
 #pragma GCC diagnostic ignored "-Wunused-function" // Unrelated static startup wrappers.
-typedef uint32_t DWORD; // This test is compiled as 32-bit, matching retail pointers.
+typedef uint32_t DWORD; // Retain exact 32-bit tick/wrap semantics on 64-bit hosts too.
+#define XBOXINPUT_TRB_ADDR_T uintptr_t
 typedef uint8_t BYTE;
 typedef int32_t LONG;
 typedef void* PVOID;
@@ -152,7 +153,7 @@ static int32_t UsbdQueueAsyncTransfer(deviceHandle* handle, UsbTrb* trb) {
   }
  }
  if (g_mode == SYNC || g_mode == SYNC_THEN_BLOCK)
-  GipOutputComplete((DWORD)trb, 0);
+  GipOutputComplete((XBOXINPUT_TRB_ADDR_T)trb, 0);
  if (g_mode == BLOCKED || g_mode == SYNC_THEN_BLOCK) longjmp(g_workerReturn, 1);
  if (g_mode == DELAYED) g_delayedPending = true;
  return 0x123456; // Deliberately opaque, not a completion status.
@@ -162,7 +163,7 @@ static void Sleep(DWORD ms) {
  g_tick += (uint32_t)ms;
  if (g_delayedPending) {
   g_delayedPending = false;
-  GipOutputComplete((DWORD)&g_gipSessions[0].outTrb, 0);
+  GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&g_gipSessions[0].outTrb, 0);
  }
  if (++g_steps >= g_limit) longjmp(g_workerReturn, 1);
 }
@@ -244,7 +245,7 @@ static void TestMissingCompletionAndStop() {
  assert(Count(XBOXINPUT_TRACE_WATCHDOG) == 2);
  assert(Last(XBOXINPUT_TRACE_MOTORS).a == 0 && Last(XBOXINPUT_TRACE_MOTORS).b == 0x6432);
  // A late callback completes the same owned transfer and permits the final stop.
- g_mode = SYNC; GipOutputComplete((DWORD)&s.outTrb, 0);
+ g_mode = SYNC; GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&s.outTrb, 0);
  RunWorker(40);
  assert(g_usbCalls == 2 && s.output.completed == 2 && s.output.rumbleCompleted == 0);
 }
@@ -265,8 +266,8 @@ static void TestBlockedSubmission(UsbMode mode) {
 static void TestDuplicateAndUnmatched() {
  GipSessionSlot& s = Reset(LOST);
  assert(GipSessionSendRumble(&s, 50, 50) == 0); RunWorker(1);
- GipOutputComplete((DWORD)&s.outTrb, 0);
- GipOutputComplete((DWORD)&s.outTrb, 0);
+ GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&s.outTrb, 0);
+ GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&s.outTrb, 0);
  assert(Last(XBOXINPUT_TRACE_CALLBACK).b == 1); // Duplicate publication visible.
  RunWorker(2);
  assert(s.outputTraceCallbacks == 2 && s.outputTraceConsumed == 1 && s.output.completed == 1);
@@ -280,7 +281,7 @@ static void TestCallbackIdentityBeforePublish() {
  assert(GipEnqueueRaw(&s, power, sizeof(power), 0) == 0); RunWorker(1);
  assert(s.output.active.bytes[0] == 5 && s.outputTraceTransfer == 1);
  g_preemptPublish = true;
- GipOutputComplete((DWORD)&s.outTrb, 0);
+ GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&s.outTrb, 0);
  assert(s.outputTraceTransfer == 99 && s.output.active.bytes[0] == 9);
  assert(Last(XBOXINPUT_TRACE_CALLBACK).transfer == 1 &&
         (Last(XBOXINPUT_TRACE_CALLBACK).tag & 255) == 5);
@@ -307,7 +308,7 @@ static void TestRetirementAndIndependentSession() {
  assert(g_usbCalls == 2 && current.output.completed == 1 && old.output.completed == 0);
  assert(memcmp(&owned, &old.output.active, sizeof(owned)) == 0);
  assert(((Last(XBOXINPUT_TRACE_CALLBACK).tag >> 16) & 255) == 1);
- GipOutputComplete((DWORD)&old.outTrb, 0); RunWorker(4);
+ GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&old.outTrb, 0); RunWorker(4);
  assert(old.output.completed == 1 && !old.output.activeValid && g_usbCalls == 2);
  assert(current.output.completed == 1 && current.outputTraceCallbacks == 1);
  assert(GipSessionSendRumble(&old, 0, 0) == -1);
@@ -535,7 +536,7 @@ static void TestLowTraceLostAndBlocked() {
  GipStopOutput(&s); SetupAdditional(1); g_mode = SYNC;
  assert(GipSessionSendRumble(&g_gipSessions[1], 40, 30) == 0); RunWorker(4);
  assert(g_usbCalls == 2 && g_gipSessions[1].output.completed == 1);
- GipOutputComplete((DWORD)&s.outTrb, 0); RunWorker(4);
+ GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&s.outTrb, 0); RunWorker(4);
  assert(s.output.completed == 1 && !s.output.activeValid);
  for (unsigned mode = BLOCKED; mode <= SYNC_THEN_BLOCK; ++mode) {
   Reset((UsbMode)mode);
@@ -548,15 +549,15 @@ static void TestLowTraceLostAndBlocked() {
 static void TestLowTraceErrorsRetained() {
  GipSessionSlot& s = Reset(LOST);
  assert(GipSessionSendRumble(&s, 50, 50) == 0); RunWorker(1);
- GipOutputComplete((DWORD)&s.outTrb, -123); RunWorker(2);
+ GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&s.outTrb, -123); RunWorker(2);
  assert(Last(XBOXINPUT_TRACE_CALLBACK).a == (DWORD)-123);
  assert(Last(XBOXINPUT_TRACE_CONSUMED).a == (DWORD)-123);
  assert(Last(XBOXINPUT_TRACE_FINISHED).a == (DWORD)-123);
  Reset(LOST);
  assert(GipSessionSendRumble(&g_gipSessions[0], 50, 50) == 0); RunWorker(1);
- GipOutputComplete((DWORD)&g_gipSessions[0].outTrb, 0);
+ GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&g_gipSessions[0].outTrb, 0);
  assert(Count(XBOXINPUT_TRACE_CALLBACK) == 0);
- GipOutputComplete((DWORD)&g_gipSessions[0].outTrb, 0);
+ GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&g_gipSessions[0].outTrb, 0);
  assert(Last(XBOXINPUT_TRACE_CALLBACK).b == 1);
  GipOutputComplete(0xDEAD, -123);
  assert(Last(XBOXINPUT_TRACE_UNMATCHED).a == 0xDEAD);
@@ -592,7 +593,7 @@ static void TestDpcHandoffSafeguards() {
  assert(owned.output.stopped && !owned.outOpen && owned.runtime.ready);
  RunWorker(40);
  assert(g_usbCalls == 1 && memcmp(&original, &owned.output.active, sizeof(original)) == 0);
- GipOutputComplete((DWORD)&owned.outTrb, 0); RunWorker(4);
+ GipOutputComplete((XBOXINPUT_TRB_ADDR_T)&owned.outTrb, 0); RunWorker(4);
  assert(owned.output.completed == 1 && !owned.output.activeValid && g_usbCalls == 1);
  // Reconnected sessions remain independent; a failed session is not reused.
  g_failAfterDpc = false; g_mode = SYNC; SetupAdditional(1);

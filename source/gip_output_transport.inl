@@ -1,5 +1,8 @@
 // Included after GipSessionSlot: all GIP OUT producers feed this single owner.
 // Never hold outputLock across allocation, logging or a stage continuation.
+#ifndef XBOXINPUT_TRB_ADDR_T
+#define XBOXINPUT_TRB_ADDR_T DWORD
+#endif
 static volatile LONG g_outputTraceUnmatchedCallbacks = 0;
 static void GipOutputTraceLog(GipSessionSlot* session, DWORD phase, DWORD command,
  DWORD transfer, DWORD a, DWORD b, DWORD c) {
@@ -128,10 +131,10 @@ static int GipSessionSendRumble(GipSessionSlot* session, BYTE left, BYTE right) 
 }
 // Completion publishes to the original mailbox and bounded diagnostic records
 // only. No locks or disk I/O. The dispatcher still exclusively owns queue state.
-static int32_t GipOutputComplete(DWORD trbAddr, int32_t status) {
+static int32_t GipOutputComplete(XBOXINPUT_TRB_ADDR_T trbAddr, int32_t status) {
  for (int i = 0; i < GIP_MAX_SESSIONS; ++i) {
   GipSessionSlot* session = &g_gipSessions[i];
-  if ((DWORD)&session->outTrb != trbAddr) continue;
+  if ((XBOXINPUT_TRB_ADDR_T)&session->outTrb != trbAddr) continue;
   // Capture identity before publishing completion: the worker may immediately
   // finish this packet and prepare the next one after the mailbox CAS.
   const DWORD transfer = session->outputTraceTransfer;
@@ -152,7 +155,7 @@ static int32_t GipOutputComplete(DWORD trbAddr, int32_t status) {
  }
  // Never dereference an unrecognized address or change USB state to diagnose it.
  XboxInputQueueLogEventEx(XBOXINPUT_LOG_OUTPUT_TRACE,
-  (XBOXINPUT_TRACE_UNMATCHED << 24) | 0x00FFFF00, 0, trbAddr, (DWORD)status,
+  (XBOXINPUT_TRACE_UNMATCHED << 24) | 0x00FFFF00, 0, (DWORD)trbAddr, (DWORD)status,
   (DWORD)InterlockedIncrement(&g_outputTraceUnmatchedCallbacks));
  return status;
 }
@@ -182,7 +185,7 @@ static void GipSubmitOutputOnUsbDpc(PVOID, PVOID context, PVOID, PVOID) {
  session->outTrb.buffer = session->output.active.bytes;
  session->outTrb.length = session->output.active.length;
  session->outTrb.flags = 1;
- session->outTrb.callback = (DWORD)GipOutputComplete;
+ session->outTrb.callback = (DWORD)(XBOXINPUT_TRB_ADDR_T)GipOutputComplete;
  session->outTrb.savedEndpoint = session->outTrb.endpoint;
  InterlockedExchange(&session->outputTraceTransfer, submitted);
  InterlockedIncrement(&session->outputTraceEntered);
@@ -193,12 +196,12 @@ static void GipSubmitOutputOnUsbDpc(PVOID, PVOID context, PVOID, PVOID) {
   (command == 9 && session->outTrb.length == 13 ?
    ((DWORD)session->output.active.bytes[8] << 8) | session->output.active.bytes[9] : 0);
  const DWORD endpoint = session->outTrb.endpoint;
- const DWORD buffer = (DWORD)session->outTrb.buffer;
+ const DWORD buffer = (DWORD)(XBOXINPUT_TRB_ADDR_T)session->outTrb.buffer;
  const DWORD callbackAddress = session->outTrb.callback;
  const DWORD flags = session->outTrb.flags;
  KfReleaseSpinLock(&session->outputLock, irql);
  GipOutputTraceLog(session, XBOXINPUT_TRACE_ENTER, command, submitted,
-  (DWORD)&session->outTrb, endpoint, packetMeta);
+  (DWORD)(XBOXINPUT_TRB_ADDR_T)&session->outTrb, endpoint, packetMeta);
  GipOutputTraceLog(session, XBOXINPUT_TRACE_BUFFER, command, submitted,
   buffer, callbackAddress, flags);
  // No plugin spinlock held across USB entry. Do not add sleeps, allocations,
@@ -247,8 +250,8 @@ static DWORD WINAPI GipOutputWorker(PVOID) {
     if (completed <= 16 || status) GipOutputLog(session, 2, command,
      (DWORD)status, submitted, completed, state);
     // Continuation can enqueue the next stage but cannot modify the TRB.
-    if (callback) ((int32_t (*)(DWORD, int32_t))callback)(
-     (DWORD)&session->outTrb, status);
+    if (callback) ((int32_t (*)(XBOXINPUT_TRB_ADDR_T, int32_t))(XBOXINPUT_TRB_ADDR_T)callback)(
+     (XBOXINPUT_TRB_ADDR_T)&session->outTrb, status);
    }
 #ifdef XBOXINPUT_SESSION_MAINTENANCE_HOOK
    GipServiceSessionMaintenance(session, now);
