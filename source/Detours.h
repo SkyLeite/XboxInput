@@ -148,11 +148,13 @@ public:
 		};
 
 		const UINT32 BranchFarAsmPreserve[] = {
-			POWERPC_STD(RegisterIndex, -0x30, 1),                                               // std   %rX, -0x30(%r1)
+			// Spill at -0x100(%r1): safely below __savegprlr_14's -0x98(%r1) save area
+			// while remaining inside the 288-byte (-0x120) PPC64 red zone.
+			POWERPC_STD(RegisterIndex, -0x100, 1),                                              // std   %rX, -0x100(%r1)
 			POWERPC_LIS(RegisterIndex, POWERPC_HI((UINT32)BranchTarget)),                     // lis   %rX, BranchTarget@hi
 			POWERPC_ORI(RegisterIndex, RegisterIndex, POWERPC_LO((UINT32)BranchTarget)),      // ori   %rX, %rX, BranchTarget@lo
 			POWERPC_MTCTR(RegisterIndex),                                                       // mtctr %rX
-			POWERPC_LD(RegisterIndex, -0x30, 1),                                                // lwz   %rX, -0x30(%r1)
+			POWERPC_LD(RegisterIndex, -0x100, 1),                                               // ld    %rX, -0x100(%r1)
 			POWERPC_BCCTR(BranchOptions, ConditionRegisterBit, Linked)                          // bcctr (bcctr 20, 0 == bctr)
 		};
 
@@ -276,12 +278,31 @@ public:
 		}
 	}
 
+	static void FlushCodeRange(const void* Address, SIZE_T Size)
+	{
+		if (!Address || Size == 0)
+			return;
+
+		const uintptr_t start = ((uintptr_t)Address) & ~(uintptr_t)0x7F;
+		const uintptr_t end = ((uintptr_t)Address) + Size;
+		for (uintptr_t line = start; line < end; line += 0x80)
+		{
+			__dcbst(0, (void*)line);
+		}
+		__sync();
+		__emit(0x4C00012C); // isync
+	}
+
 	bool Install()
 	{
 		//
-		// Check if we are already hooked.
+		// Check if we are already hooked or misconfigured.
 		//
-		if (this->OriginalLength != 0)
+		if (!this->HookSource || !this->HookTarget || this->OriginalLength != 0)
+			return false;
+
+		// Worst case: 4 relocated branches (4 * 24) + tail branch (24) = 120 bytes.
+		if (Detour::TrampolineSize + 128 > sizeof(Detour::TrampolineBuffer))
 			return false;
 
 		const auto HookSize = Detour::WriteFarBranch(NULL, this->HookTarget, false, false);
@@ -296,7 +317,8 @@ public:
 		//
 		// Create trampoline and copy and fix instructions to the trampoline.
 		//
-		this->TrampolineAddress = &Detour::TrampolineBuffer[Detour::TrampolineSize];
+		const SIZE_T trampolineStart = Detour::TrampolineSize;
+		this->TrampolineAddress = &Detour::TrampolineBuffer[trampolineStart];
 
 		for (SIZE_T i = 0; i < (HookSize / 4); i++)
 		{
@@ -312,10 +334,15 @@ public:
 
 		Detour::TrampolineSize += Detour::WriteFarBranch(&Detour::TrampolineBuffer[Detour::TrampolineSize], AfterBranchAddress, false, true);
 
+		// Ensure the trampoline is visible in instruction cache before any core
+		// can enter HookSource and jump through the detour.
+		Detour::FlushCodeRange(this->TrampolineAddress, Detour::TrampolineSize - trampolineStart);
+
 		//
 		// Finally write the branch to the function that we are hooking.
 		//
 		Detour::WriteFarBranch(this->HookSource, this->HookTarget, false, false);
+		Detour::FlushCodeRange(this->HookSource, HookSize);
 
 		return true;
 	}
@@ -324,7 +351,10 @@ public:
 	{
 		if (this->HookSource && this->OriginalLength)
 		{
-			memcpy(this->HookSource, this->OriginalInstructions, this->OriginalLength);
+			void* source = this->HookSource;
+			SIZE_T length = this->OriginalLength;
+			memcpy(source, this->OriginalInstructions, length);
+			Detour::FlushCodeRange(source, length);
 
 			this->OriginalLength = 0;
 			this->HookSource = NULL;
