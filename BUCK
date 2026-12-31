@@ -35,7 +35,6 @@ xbox360_system_module(
         "-D_XBOX",
         "-DXBOXINPUT_XENON_FORGE",
         "-DXBOXINPUT_GIP_ONLY",
-        "-DXBOXINPUT_NO_USB_RESET",
         "-DXBOXINPUT_NO_NOTIFY_PATCH",
         "-DXBOXINPUT_KEEP_DRIVER",
     ],

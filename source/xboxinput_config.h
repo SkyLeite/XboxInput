@@ -25,6 +25,7 @@ static char g_xboxInputConfigPath[MAX_PATH] = "HDD:\\XboxInput.ini";
 static char g_xboxInputReloadPath[MAX_PATH] = "HDD:\\XboxInput.reload";
 static char g_xboxInputLogPath[MAX_PATH] = "HDD:\\XboxInputGip.log";
 static char g_xboxInputProbePath[MAX_PATH] = "HDD:\\XboxInputCompatProbe.log";
+static char g_xboxInputModuleDirectory[MAX_PATH] = "";
 static DWORD g_xboxInputPrivateMountStatus = (DWORD)-1;
 static bool g_xboxInputUsingPrivateMount = false;
 
@@ -38,10 +39,11 @@ struct XboxInputConfig {
 	int guideCooldownMs;
 	bool connectNotification;
 	bool connectRumble;
+	int usbResetOnBoot; // 0 = off, 1 = auto (internal storage only), 2 = force (even from USB)
 	bool loadedFromFile;
 };
 
-static XboxInputConfig g_xboxInputConfig = { true, 1000, true, true, false };
+static XboxInputConfig g_xboxInputConfig = { true, 1000, true, true, 1, false };
 
 static void XboxInputConfigTrim(char* text) {
 	if (!text) return;
@@ -101,6 +103,9 @@ static bool XboxInputWriteDefaultConfig(const char* path) {
 		"[Feedback]\r\n"
 		"ConnectNotification = 1\r\n"
 		"ConnectRumble = 1\r\n\r\n"
+		"[Usb]\r\n"
+		"; 0 = off, 1 = auto (internal storage), 2/force = force even when loaded from USB\r\n"
+		"UsbResetOnBoot = 1\r\n\r\n"
 		"[GamepadMapping]\r\n"
 		"A = A\r\nB = B\r\nX = X\r\nY = Y\r\n"
 		"DpadUp = DpadUp\r\nDpadDown = DpadDown\r\n"
@@ -204,6 +209,7 @@ static bool XboxInputSelectModuleDirectory(PVOID moduleAddress) {
 	char moduleDirectory[MAX_PATH];
 	if (!XboxInputGetModuleDirectory(moduleAddress, moduleDirectory,
 		sizeof(moduleDirectory))) return false;
+	strcpy(g_xboxInputModuleDirectory, moduleDirectory);
 	if (strncmp(moduleDirectory, "\\Device\\", 8) == 0) {
 		if (!XboxInputMountNativeDirectory(moduleDirectory)) return false;
 		return XboxInputSetConfigPaths(XBOXINPUT_PRIVATE_DRIVE);
@@ -280,6 +286,14 @@ static bool XboxInputParseConfig(const char* path,
 				g_xboxInputConfig.connectNotification = XboxInputConfigBool(value);
 			else if (_stricmp(key, "ConnectRumble") == 0)
 				g_xboxInputConfig.connectRumble = XboxInputConfigBool(value);
+		}
+		else if (includeGuide && _stricmp(section, "Usb") == 0) {
+			if (_stricmp(key, "UsbResetOnBoot") == 0) {
+				if (_stricmp(value, "force") == 0 || strcmp(value, "2") == 0)
+					g_xboxInputConfig.usbResetOnBoot = 2;
+				else
+					g_xboxInputConfig.usbResetOnBoot = XboxInputConfigBool(value) ? 1 : 0;
+			}
 		}
 	}
 	fclose(file);

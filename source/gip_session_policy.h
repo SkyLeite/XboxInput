@@ -184,4 +184,30 @@ struct XboxInputConnectPulse {
 	}
 };
 
+static inline char XboxInputAsciiLower(char c) {
+	return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static inline bool XboxInputStartsWithCI(const char* s, const char* prefix) {
+	if (!s || !prefix)
+		return false;
+	while (*prefix) {
+		if (!*s || XboxInputAsciiLower(*s) != XboxInputAsciiLower(*prefix))
+			return false;
+		++s;
+		++prefix;
+	}
+	return true;
+}
+
+// Returns true if a module or config path points to USB mass storage (e.g.
+// "\Device\Mass0\..." or "Usb0:\..."). Used to avoid tearing down the USB bus
+// at boot when the plugin itself was loaded from a USB stick (BadAvatar/USB).
+static inline bool XboxInputIsUsbStoragePath(const char* path) {
+	if (!path || !path[0])
+		return false;
+	return XboxInputStartsWithCI(path, "usb") ||
+		XboxInputStartsWithCI(path, "\\device\\mass");
+}
+
 #endif

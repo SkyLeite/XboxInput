@@ -51,7 +51,7 @@
       <InlineFunctionExpansion>AnySuitable</InlineFunctionExpansion>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
-      <PreprocessorDefinitions>NDEBUG;_XBOX;LTCG;XBOXINPUT_GIP_ONLY;XBOXINPUT_NO_USB_RESET;XBOXINPUT_NO_NOTIFY_PATCH;XBOXINPUT_KEEP_DRIVER;$(XboxInputCompatProbe);$(XboxInputLoadNotify);$(XboxInputWgcWorkaround);$(XboxInputDisableFileLog);$(XboxInputNullLogger)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_XBOX;LTCG;XBOXINPUT_GIP_ONLY;XBOXINPUT_NO_NOTIFY_PATCH;XBOXINPUT_KEEP_DRIVER;$(XboxInputCompatProbe);$(XboxInputLoadNotify);$(XboxInputWgcWorkaround);$(XboxInputDisableFileLog);$(XboxInputNullLogger)</PreprocessorDefinitions>
       <StringPooling>true</StringPooling>
       <ExceptionHandling>false</ExceptionHandling>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>

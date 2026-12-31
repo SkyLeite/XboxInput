@@ -91,11 +91,26 @@ static void TestConnectRumblePulse() {
 	assert(!pulse.Poll(3500, &left, &right));
 }
 
+static void TestUsbStoragePathDetection() {
+	assert(XboxInputIsUsbStoragePath("Usb:\\XboxInput.ini"));
+	assert(XboxInputIsUsbStoragePath("usb0:\\"));
+	assert(XboxInputIsUsbStoragePath("UsbMu:\\XboxInput.ini"));
+	assert(XboxInputIsUsbStoragePath("\\Device\\Mass0\\XboxInput\\"));
+	assert(XboxInputIsUsbStoragePath("\\device\\mass1\\"));
+	assert(!XboxInputIsUsbStoragePath("HDD:\\XboxInput.ini"));
+	assert(!XboxInputIsUsbStoragePath("\\Device\\Harddisk0\\Partition1\\"));
+	assert(!XboxInputIsUsbStoragePath("IntMu:\\"));
+	assert(!XboxInputIsUsbStoragePath("XboxInputCfg:\\XboxInput.ini"));
+	assert(!XboxInputIsUsbStoragePath(""));
+	assert(!XboxInputIsUsbStoragePath(0));
+}
+
 int main() {
 	TestChunkedAndNonChunkedAck();
 	TestMidSessionReannouncePolicy();
 	TestConnectedMessageFormatting();
 	TestConnectRumblePulse();
-	puts("PASS: GIP chunked/guide ACKs, mid-session ANNOUNCE reinit, connect toast formatting, and connect rumble pulse");
+	TestUsbStoragePathDetection();
+	puts("PASS: GIP chunked/guide ACKs, mid-session ANNOUNCE reinit, USB path guard, connect toast, and rumble pulse");
 	return 0;
 }

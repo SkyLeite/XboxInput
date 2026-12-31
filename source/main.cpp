@@ -210,6 +210,7 @@ enum XboxInputInitStep {
 	XBOXINPUT_INIT_COMPLETE,
 	XBOXINPUT_INIT_ABORT_UNSUPPORTED,
 	XBOXINPUT_INIT_ABORT_FUNCTIONS,
+	XBOXINPUT_INIT_USB_RESET_DONE,
 };
 
 enum XboxInputUsbStep {
@@ -467,6 +468,7 @@ static const char* XboxInputInitStepName(DWORD step) {
 	case XBOXINPUT_INIT_COMPLETE: return "startup_complete";
 	case XBOXINPUT_INIT_ABORT_UNSUPPORTED: return "startup_inert_unsupported_environment";
 	case XBOXINPUT_INIT_ABORT_FUNCTIONS: return "startup_inert_function_resolution_failed";
+	case XBOXINPUT_INIT_USB_RESET_DONE: return "usb_reset_done";
 	default: return "unknown";
 	}
 }
@@ -5806,9 +5808,6 @@ bool initFunctionPointers() {
 #ifndef XBOXINPUT_NO_NOTIFY_PATCH
 	if (!NotificationPatchPtr)          missing |= 0x00002000;
 #endif
-#ifndef XBOXINPUT_NO_USB_RESET
-	if (!MmFreePhysicalMemory)           missing |= 0x00004000;
-#endif
 	g_xboxInputMissingFunctions = missing;
 	if (missing) {
 		DbgPrint("XBOXINPUT: required export validation failed mask=%08X\r\n", missing);
@@ -5822,21 +5821,10 @@ bool initFunctionPointers() {
 		UsbdPowerDownNotification = (usbd_powerdown_notification_func_t)0x8010E140; // argument to last function call in UsbdDriverEntry
 		UsbdDriverEntry = (usbd_powerdown_notification_func_t)0x8010DE48; // 7D 88 02 A6 ? ? ? ? 94 21 ? ? 3C 80 ? ? 38 A0 
 
-		// Remove two usb related bugchecks to allow reinitialisation of the usb driver
-		*(DWORD*)0x80116298 = 0x48000018;
-		*(DWORD*)0x801132A4 = 0x48000018;
-
-		// DEVKIT only: Remove assertions(Microsoft did not think that we'd come and reset the usb driver, never let them know your next move typa shit)
-		/*
-		*(DWORD*)0x80096B84 = 0x60000000;
-		*(DWORD*)0x80095F6C = 0x60000000;
-		*(DWORD*)0x80116584 = 0x60000000;
-		*(DWORD*)0x80116598 = 0x60000000;
-		*/
-
 		// Prevent double registration of Usbd handlers because the console wont shutdown cleanly otherwise
-		* (DWORD*)0x8010E04C = 0x60000000;
+		*(DWORD*)0x8010E04C = 0x60000000;
 		*(DWORD*)0x8010E05C = 0x60000000;
+		Detour::FlushCodeRange((void*)0x8010E04C, 0x14);
 		UsbPhysicalPage = 0x8020A9B8;
 
 		*(uint16_t*)0x8176A7C6 = 80; // Register custom notification type condition
@@ -5849,49 +5837,12 @@ bool initFunctionPointers() {
 		UsbdPowerDownNotification = (usbd_powerdown_notification_func_t)0x800D8FC8; // argument to last function call in UsbdDriverEntry
 		UsbdDriverEntry = (usbd_powerdown_notification_func_t)0x800D8D08; // 7D 88 02 A6 ? ? ? ? 94 21 ? ? 3C 80 ? ? 38 A0 
 
-		// Remove two usb related bugchecks to allow reinitialisation of the usb driver
-		//
-		// These are needed ONLY for the one-time USB driver reset that DllMain performs
-		// right after loading (UsbdPowerDownNotification -> MmFreePhysicalMemory ->
-		// UsbdDriverEntry). Building without them hangs the console before bootanim
-		// finishes, which proves they are load-bearing for that sequence.
-		//
-		// But leaving them applied permanently removes fault-containment at RUNTIME, and
-		// that is the prime suspect for the disconnect freeze (docs/usb_stack.md):
-		//   - no plugin at all: controller power-on floods STATUS_ACCESS_VIOLATION
-		//     (0xC0000005) FirstChance and the console KEEPS RUNNING
-		//   - killtest build (never claims, opens no endpoints): FREEZES on disconnect
-		//   - the only thing killtest shares with us that a no-plugin boot lacks is
-		//     these patches
-		//
-		// So: record the originals here, and restore the two BUGCHECK sites once the
-		// reset is done (GipRestoreUsbBugchecks, called at the end of DllMain).
-		// Only needed because of the USB driver reset below. If that is skipped, these
-		// are not applied at all and kernel fault containment is never disturbed.
-#ifndef XBOXINPUT_NO_USB_RESET
-		GipSavePatch(0, (DWORD*)0x800E05E4);
-		GipSavePatch(1, (DWORD*)0x800DD8E0);
-		*(DWORD*)0x800E05E4 = 0x48000018;
-		*(DWORD*)0x800DD8E0 = 0x48000018;
-#endif
-
-		// Prevent double registration of Usbd handlers because the console wont shutdown
-		// cleanly otherwise.
-		//
-		// *** PRIME SUSPECT, AND NEVER ONCE REMOVED IN A TEST BUILD. ***
-		// These two writes sat outside every #ifdef, so they were present in killtest,
-		// noreset, giponly, nonotify, fixremove, silentremove, noreclaim and noclose —
-		// every configuration that froze — and absent from the one that survives, which
-		// is a boot with no plugin at all. Level < 2 is the first build ever to skip them.
-		//
-		// They also only matter if UsbdDriverEntry runs a SECOND time: both addresses are
-		// inside it (UsbdDriverEntry = 0x800D8D08, UsbdPowerDownNotification = 0x800D8FC8,
-		// so 0x800D8EF0/0x800D8F00 are +0x1E8/+0x1F8, well within that range — see
-		// docs/kernel_api.md). With the USB reset skipped, UsbdDriverEntry is never
-		// re-entered, so at levels 2–5 these are inert as far as execution goes.
 #if XBOXINPUT_BUILD_LEVEL >= XBOXINPUT_LEVEL_NOPS
+		// Prevent double registration of Usbd handlers if UsbdDriverEntry runs
+		// a second time for boot-time USB re-enumeration.
 		*(DWORD*)0x800D8F00 = 0x60000000;
 		*(DWORD*)0x800D8EF0 = 0x60000000;
+		Detour::FlushCodeRange((void*)0x800D8EF0, 0x14);
 #endif
 		UsbPhysicalPage = 0x801A8098;
 
@@ -5996,12 +5947,13 @@ static DWORD XboxInputInitializeThread(PVOID) {
 		// parsed globals, so no hot path or raised-IRQL context ever touches the disk.
 		XboxInputSetDefaultMapping(&g_xboxInputGamepadMapping);
 		bool cfgFound = cfgPathReady && XboxInputLoadConfig(XBOXINPUT_CFG_PATH);
-		XBOXINPUT_LOG("XBOXINPUT: config %s %s - guide=%d cooldown=%dms connectNotify=%d connectRumble=%d\r\n",
+		XBOXINPUT_LOG("XBOXINPUT: config %s %s - guide=%d cooldown=%dms connectNotify=%d connectRumble=%d usbReset=%d\r\n",
 			cfgFound ? (cfgExisted ? "loaded from" : "generated at") :
 				"defaults; no writable path for",
 			XBOXINPUT_CFG_PATH,
 			g_xboxInputConfig.guideButton, g_xboxInputConfig.guideCooldownMs,
-			g_xboxInputConfig.connectNotification, g_xboxInputConfig.connectRumble);
+			g_xboxInputConfig.connectNotification, g_xboxInputConfig.connectRumble,
+			g_xboxInputConfig.usbResetOnBoot);
 		XBOXINPUT_LOG("XBOXINPUT: mapping swapSticks=%d swapTriggers=%d invert=%d/%d/%d/%d "
 			"stickDz=%u/%u triggerDz=%u/%u rumble=%u%%\r\n",
 			g_xboxInputGamepadMapping.swapSticks,
@@ -6027,7 +5979,14 @@ static DWORD XboxInputInitializeThread(PVOID) {
 			// No detours have been installed. Remain loaded only to persist the error.
 			return TRUE;
 		}
-		XboxInputQueueLogEvent(XBOXINPUT_LOG_INIT_STEP, XBOXINPUT_INIT_FUNCTIONS_READY, 0);
+		const DWORD optExportsMask =
+			(g_xboxInputExecutableModule ? 0x01u : 0u) |
+			(g_xboxInputHeaderField ? 0x02u : 0u) |
+			(g_xboxInputIsAddressValid ? 0x04u : 0u) |
+			(XamGetCurrentTitleIdPtr ? 0x08u : 0u) |
+			(g_xboxInputIsXbox1TitleId ? 0x10u : 0u) |
+			(MmFreePhysicalMemory ? 0x20u : 0u);
+		XboxInputQueueLogEvent(XBOXINPUT_LOG_INIT_STEP, XBOXINPUT_INIT_FUNCTIONS_READY, optExportsMask);
 
 		DbgPrint("EINTIM: Loading mappings!\r\n");
 #ifndef XBOXINPUT_GIP_ONLY
@@ -6094,42 +6053,52 @@ static DWORD XboxInputInitializeThread(PVOID) {
 		XBOXINPUT_LOG("XBOXINPUT: XamInput/XInputd detours SKIPPED (level %d)\r\n", XBOXINPUT_BUILD_LEVEL);
 #endif
 
-		// This is a dirty way of forcing the system to reenumerate USB devices so you don't need to replug the controllers
-		//
-		// XBOXINPUT_NO_USB_RESET skips it. This is the strongest remaining suspect for
-		// the disconnect freeze: it is a full USB stack teardown and re-entry (the author
-		// calls it "dirty", and it frees a physical page out from under the driver), it is
-		// shared by the killtest build and this one, and it is absent from a no-plugin
-		// boot - which is the exact configuration that survives a disconnect.
-		//
-		// We do not need it. Its only benefit is that devices already plugged in when the
-		// plugin loads get re-enumerated; the controller is powered on after boot anyway, so
-		// our UsbdAddDeviceComplete detour sees it arrive normally.
-		//
-		// Skipping it also makes the bugcheck patches unnecessary, since those exist
-		// solely to let this sequence run - which is why the earlier "skip the patches but
-		// still do the reset" build hung at boot.
+		// Re-enumerate USB devices already plugged in before DashLaunch loaded
+		// XboxInput.xex so controllers connected at power-on work without replugging.
+		// Automatically skipped if XboxInput.xex itself was loaded from USB storage
+		// (e.g. BadAvatar/USB installs) or disabled via [Usb] UsbResetOnBoot = 0.
 #ifndef XBOXINPUT_NO_USB_RESET
-		DbgPrint("EINTIM: Resetting USB driver!\n");
-		UsbdPowerDownNotification();
-
-		// For some reason microsoft doesnt clean up this page by themselves in the shutdown notification, so ill do it for them, call me mr nice guy :)
-		MmFreePhysicalMemory(0, *(DWORD*)UsbPhysicalPage);
-		DbgPrint("EINTIM: USB driver shutdown complete.\n");
-
-		UsbdDriverEntry();
-		DbgPrint("EINTIM: USB driver reset complete.\n");
-
-		// The USB driver reset is done, so the bugchecks are no longer in the way.
-		// Put them back: with fault containment restored, a USB fault at runtime
-		// (e.g. the controller going to sleep) should raise a survivable exception the way
-		// it does with no plugin loaded, instead of hanging the console.
-		// OFF by default. Restoring the bugchecks did NOT fix the disconnect freeze, and
-		// it coincided with titles failing to launch - so it is a suspected regression,
-		// not a neutral change. Only enable to re-test.
+		const bool loadedFromUsb =
+			XboxInputIsUsbStoragePath(g_xboxInputModuleDirectory) ||
+			XboxInputIsUsbStoragePath(XBOXINPUT_CFG_PATH);
+		const bool allowReset = g_xboxInputConfig.usbResetOnBoot >= 2 ||
+			(g_xboxInputConfig.usbResetOnBoot == 1 && !loadedFromUsb);
+		const bool canResetUsb = allowReset &&
+			MmFreePhysicalMemory && UsbdPowerDownNotification &&
+			UsbdDriverEntry && UsbPhysicalPage;
+		if (canResetUsb) {
+			if (isDevkit) {
+				*(DWORD*)0x80116298 = 0x48000018;
+				*(DWORD*)0x801132A4 = 0x48000018;
+				Detour::FlushCodeRange((void*)0x80116298, 4);
+				Detour::FlushCodeRange((void*)0x801132A4, 4);
+			}
+			else {
+				GipSavePatch(0, (DWORD*)0x800E05E4);
+				GipSavePatch(1, (DWORD*)0x800DD8E0);
+				*(DWORD*)0x800E05E4 = 0x48000018;
+				*(DWORD*)0x800DD8E0 = 0x48000018;
+				Detour::FlushCodeRange((void*)0x800E05E4, 4);
+				Detour::FlushCodeRange((void*)0x800DD8E0, 4);
+			}
+			XBOXINPUT_LOG("XBOXINPUT: Resetting USB driver to claim already-connected controllers\r\n");
+			UsbdPowerDownNotification();
+			DWORD usbPhys = *(DWORD*)UsbPhysicalPage;
+			if (usbPhys != 0)
+				MmFreePhysicalMemory(0, usbPhys);
+			UsbdDriverEntry();
+			XBOXINPUT_LOG("XBOXINPUT: USB driver reset complete\r\n");
+			XboxInputQueueLogEvent(XBOXINPUT_LOG_INIT_STEP, XBOXINPUT_INIT_USB_RESET_DONE, usbPhys);
 #ifdef XBOXINPUT_RESTORE_BUGCHECKS
-		GipRestoreUsbBugchecks();
+			GipRestoreUsbBugchecks();
 #endif
+		}
+		else {
+			XBOXINPUT_LOG("XBOXINPUT: USB driver reset SKIPPED (cfg=%d usbStorage=%d)\r\n",
+				g_xboxInputConfig.usbResetOnBoot, loadedFromUsb ? 1 : 0);
+			XboxInputQueueLogEvent(XBOXINPUT_LOG_INIT_STEP, XBOXINPUT_INIT_USB_RESET_SKIPPED,
+				loadedFromUsb ? 2 : 1);
+		}
 #else
 		XBOXINPUT_LOG("XBOXINPUT: USB driver reset SKIPPED - power the controller on AFTER boot\r\n");
 		XboxInputQueueLogEvent(XBOXINPUT_LOG_INIT_STEP, XBOXINPUT_INIT_USB_RESET_SKIPPED, 0);
