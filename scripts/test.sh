@@ -35,7 +35,7 @@ run_transport() {
     local name="$1"
     shift
     local exe="$OUT_DIR/$name"
-    "$CXX" "${COMMON_FLAGS[@]}" "$@" "$TEST_DIR/gip_output_transport_tests.cpp" -o "$exe"
+    "$CXX" "${COMMON_FLAGS[@]}" "$@" "$TEST_DIR/gip_output_transport_tests.cpp" -o "$exe" &&
     "$exe"
 }
 

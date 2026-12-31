@@ -21,11 +21,12 @@ typedef void* PVOID;
 #define GIP_MAX_SESSIONS 32
 enum { XBOXINPUT_LOG_OUTPUT = 13, XBOXINPUT_LOG_OUTPUT_TRACE = 14 };
 struct deviceHandle { int unused; };
+typedef deviceHandle FakeDeviceHandle;
 struct UsbTrb { BYTE* buffer; DWORD length, flags, callback, endpoint, savedEndpoint; };
 enum { XBOXINPUT_QUIRK_RUMBLE_SETUP = 1 };
 struct Profile { DWORD quirks; };
 struct Runtime { BYTE playerIndex; bool stopping, ready; Profile* profile; };
-struct Extension { deviceHandle* deviceHandle; };
+struct Extension { FakeDeviceHandle* deviceHandle; };
 struct GipSessionSlot {
  bool reserved; Runtime runtime; Extension ext; UsbTrb outTrb;
  bool outOpen; DWORD outputLock; XboxInputOutputQueue output;
